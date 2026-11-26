@@ -22,6 +22,7 @@ urlpatterns = [
     path('api/', include('class_management.urls')),
     path('api/', include('grading.urls')),
     path('api/', include('payroll.urls')),
+    path('api/', include('contracts.urls')),
     path('api/', include('reports.urls')),
     path('api/', include('teacher_priority.urls')),
 ]

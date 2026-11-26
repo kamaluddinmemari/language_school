@@ -227,6 +227,15 @@ def _apply_repeat(payload, task=None):
         payload['end_date'] = None
 
 
+def _task_open_today(task, today):
+    """آیا امروز می‌شود انجامش را ثبت کرد؟ بازهٔ فعال، یا ددلاینِ گذشته‌ای که هنوز کسی انجامش نداده (دیرکرد)."""
+    if task.start_date > today:
+        return False
+    if not task.end_date or today <= task.end_date:
+        return True
+    return not task.completions.exists()
+
+
 def _task_manager(user):
     return user.role in TASK_MANAGER_ROLES
 
@@ -238,9 +247,11 @@ class DailyTaskListCreateView(APIView):
         today = timezone.localdate()
         archive_cutoff = timezone.now() - timedelta(days=5)
         archived_ids = DailyTask.objects.filter(is_information=False).annotate(last_completion=models.Max('completions__completed_at')).filter(last_completion__lte=archive_cutoff).values('pk')
+        # کارِ دارای ددلاینِ گذشته تا وقتی هیچ‌کس انجامش نداده در فهرست می‌ماند (شمارندهٔ تأخیر قرمز)؛ فقط ۳۰ روز اخیر تا کارهای قدیمی فهرست را شلوغ نکنند
+        overdue_open = models.Q(is_information=False, end_date__lt=today, end_date__gte=today - timedelta(days=30), completions__isnull=True)
         qs = DailyTask.objects.filter(is_active=True, start_date__lte=today).filter(
-            models.Q(end_date__isnull=True) | models.Q(end_date__gte=today)
-        ).filter(archived_at__isnull=True).exclude(pk__in=archived_ids).prefetch_related('assigned_to', 'completions', 'replies')
+            models.Q(end_date__isnull=True) | models.Q(end_date__gte=today) | overdue_open
+        ).filter(archived_at__isnull=True).exclude(pk__in=archived_ids).prefetch_related('assigned_to', 'completions', 'replies').distinct()
         if request.user.role not in TASK_MANAGER_ROLES:
             qs = qs.filter(models.Q(audience_mode='normal') | models.Q(assigned_to__isnull=True) | models.Q(assigned_to=request.user)).distinct()
         return Response(DailyTaskSerializer(qs, many=True, context={'request': request}).data)
@@ -289,9 +300,20 @@ class DailyTaskDetailView(APIView):
     def delete(self, request, pk):
         if not _task_manager(request.user):
             return Response({'error': 'دسترسی ندارید'}, status=status.HTTP_403_FORBIDDEN)
-        deleted, _ = DailyTask.objects.filter(pk=pk).delete()
-        if not deleted:
+        task = DailyTask.objects.filter(pk=pk).first()
+        if not task:
             return Response({'error': 'دستور کاری پیدا نشد'}, status=status.HTTP_404_NOT_FOUND)
+        try:
+            for reply in DailyTaskReply.objects.filter(task=task).exclude(attachment=''):
+                try:
+                    reply.attachment.delete(save=False)
+                except Exception:  # نبودنِ فایل روی دیسک نباید مانع حذف دستور شود
+                    pass
+            task.delete()
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).exception('daily task delete failed')
+            return Response({'error': f'حذف دستور انجام نشد ({type(exc).__name__}: {exc})'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         return Response({'message': 'دستور کاری حذف شد'})
 
 
@@ -338,9 +360,13 @@ class DailyTaskArchiveView(APIView):
         if not isinstance(raw_ids, list) or not raw_ids:
             return Response({'error': 'فهرست دستورهای انتخاب‌شده خالی است'}, status=status.HTTP_400_BAD_REQUEST)
         cutoff = timezone.now() - timedelta(days=5)
-        archived_ids = list(DailyTask.objects.filter(pk__in=raw_ids, is_active=True, is_information=False).annotate(
-            last_completion=models.Max('completions__completed_at')
-        ).filter(models.Q(archived_at__isnull=False) | models.Q(last_completion__lte=cutoff)).values_list('pk', flat=True))
+        if request.data.get('force') in (True, 'true', '1', 1):
+            # حذف مستقیم یک دستور از فهرست اصلی (حتی انجام‌نشده یا اطلاع‌رسانی) — با POST تا به محدودیت متد DELETE نخورد
+            archived_ids = list(DailyTask.objects.filter(pk__in=raw_ids).values_list('pk', flat=True))
+        else:
+            archived_ids = list(DailyTask.objects.filter(pk__in=raw_ids, is_active=True, is_information=False).annotate(
+                last_completion=models.Max('completions__completed_at')
+            ).filter(models.Q(archived_at__isnull=False) | models.Q(last_completion__lte=cutoff)).values_list('pk', flat=True))
         if not archived_ids:
             return Response({'deleted': 0})
         for reply in DailyTaskReply.objects.filter(task_id__in=archived_ids).exclude(attachment=''):
@@ -372,7 +398,7 @@ class DailyTaskCompleteView(APIView):
         if task.is_information:
             return Response({'error': 'این مورد اطلاع‌رسانی است و ثبت انجام ندارد'}, status=status.HTTP_400_BAD_REQUEST)
         today = timezone.localdate()
-        if not (task.start_date <= today and (not task.end_date or today <= task.end_date)):
+        if not _task_open_today(task, today):
             return Response({'error': 'این دستور در بازهٔ امروز فعال نیست'}, status=status.HTTP_400_BAD_REQUEST)
         target = request.user
         requested_employee = request.data.get('employee_id')
@@ -391,8 +417,11 @@ class DailyTaskCompleteView(APIView):
             DailyTaskCompletion.objects.filter(task=task, employee=target, completed_on=today).delete()
             return Response({'completed': False, 'employee_id': target.pk})
         note = str(request.data.get('note') or '').strip()[:4000]
+        now = timezone.now()
+        deadline = task.deadline_at
+        delay_minutes = int((now - deadline).total_seconds() // 60) + 1 if deadline and now > deadline else 0  # تأخیر ثبت‌شده برای همیشه می‌ماند
         completion, created = DailyTaskCompletion.objects.get_or_create(
-            task=task, employee=target, completed_on=today, defaults={'note': note}
+            task=task, employee=target, completed_on=today, defaults={'note': note, 'delay_minutes': delay_minutes}
         )
         if not created and note and completion.note != note:
             completion.note = note
@@ -407,7 +436,7 @@ class DailyTaskCompleteView(APIView):
         if not task:
             return Response({'error': 'دستور کاری پیدا نشد'}, status=status.HTTP_404_NOT_FOUND)
         today = timezone.localdate()
-        if not (task.start_date <= today and (not task.end_date or today <= task.end_date)):
+        if not _task_open_today(task, today) and not task.completions.filter(completed_on=today).exists():
             return Response({'error': 'این دستور در بازهٔ امروز فعال نیست'}, status=status.HTTP_400_BAD_REQUEST)
         target = request.user
         requested_employee = request.data.get('employee_id')

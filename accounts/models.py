@@ -59,6 +59,9 @@ class User(AbstractUser):
     gender = models.CharField(max_length=10, choices=Gender.choices, blank=True, help_text='برای دانش‌آموزان، مبنای تخصیص کلاس دخترانه/پسرانه/مختلط')
     language_level = models.CharField(max_length=50, blank=True)
     teacher_level = models.CharField(max_length=50, blank=True)
+    education_level = models.CharField(max_length=60, blank=True, default='', help_text='مقطع تحصیلی (برای استاد)')
+    education_field = models.CharField(max_length=120, blank=True, default='', help_text='رشتهٔ تحصیلی (برای استاد)')
+    address = models.TextField(blank=True, default='', help_text='نشانی محل سکونت (برای استاد)')
     avatar = models.ImageField(upload_to='avatars/', null=True, blank=True)
     wallet_balance = models.PositiveIntegerField(default=0, help_text='موجودی کیف پول دانش‌آموز (تومان) — از طریق «انتقال به کیف پول» یا واریز دستی مدیر شارژ می‌شود')
     needs_editing = models.BooleanField(

@@ -210,7 +210,7 @@ def roster_attendance_payload(slot, session_count=DEFAULT_SESSION_COUNT):
     # «کلاً نیامده»: در رستر می‌ماند ولی با نشان قرمز دیده می‌شود
     never_came_people = set(UnregisteredStudent.objects.filter(
         term_id=slot.term_id, misplaced_from_slot=slot,
-        attendance_transfer='never_came', status=UnregisteredStudent.Status.TRACKING,
+        attendance_transfer='never_came', followup_category=UnregisteredStudent.FollowupCategory.DROPOUT, status=UnregisteredStudent.Status.TRACKING,
     ).values_list('first_name', 'last_name', 'national_code', 'phone'))
 
     def _identity(student):

@@ -350,7 +350,7 @@ class UnregisteredStudentListView(generics.ListCreateAPIView):
         if not can_edit_menu(self.request.user, "followups"):
             return UnregisteredStudent.objects.none()
         purge_old_archives()
-        qs = UnregisteredStudent.objects.all().select_related('term', 'assigned_to', 'submitted_by', 'reported_slot', 'dropout_from_term', 'misplaced_from_slot').prefetch_related('followups__followed_up_by')
+        qs = UnregisteredStudent.objects.exclude(followup_category=UnregisteredStudent.FollowupCategory.WAITING).all().select_related('term', 'assigned_to', 'submitted_by', 'reported_slot', 'dropout_from_term', 'misplaced_from_slot').prefetch_related('followups__followed_up_by')
         term_id = self.request.query_params.get('term_id')
         if term_id:
             from class_management.models import Term
@@ -429,6 +429,17 @@ class UnregisteredStudentListView(generics.ListCreateAPIView):
         identity = build_identity_key(data.get('national_code'), data.get('phone'), data.get('first_name'), data.get('last_name'), data.get('class_level'))
         person_prefix = build_person_key(data.get('national_code'), data.get('phone'), data.get('first_name'), data.get('last_name')) + '|level:'
         exact_person = UnregisteredStudent.objects.filter(term=term, identity_key__startswith=person_prefix).order_by('-created_at', '-id')
+        waiting_existing = exact_person.filter(
+            followup_category=UnregisteredStudent.FollowupCategory.WAITING, status=UnregisteredStudent.Status.TRACKING,
+        ).first()
+        if waiting_existing and exact_person.count() == 1:
+            # فرد در لیست پایین (منتظر ثبت‌نام) است؛ با ثبت دستی به لیست بالا می‌آید و از پایین برداشته می‌شود (یکتایی بین دو جدول)
+            before = waiting_existing.category_before_move
+            waiting_existing.followup_category = before if before in ('unpaid', 'dropout', 'none') else UnregisteredStudent.FollowupCategory.UNPAID
+            waiting_existing.category_before_move = ''
+            waiting_existing.move_direction, waiting_existing.moved_at = 'up', timezone.now()
+            waiting_existing.save()
+            return Response(self.get_serializer(waiting_existing).data, status=status.HTTP_201_CREATED)
         if exact_person.exists():
             # فردی که قبلاً «کلاً نیامده» گزارش شده بود و حالا در کلاس دیگری ثبت شد: همان ردیف پیگیری به‌روز می‌شود
             _prev = exact_person.first()
@@ -436,7 +447,7 @@ class UnregisteredStudentListView(generics.ListCreateAPIView):
                 from .alerts import apply_found_elsewhere
                 if apply_found_elsewhere(_prev, picked_slot, request.user):
                     return Response({'message': 'این فرد قبلاً «کلاً نیامده» ثبت شده بود؛ در کلاس جدید پیدا شد و توضیح جابجایی (زرد) ثبت شد', 'found_elsewhere': True, 'id': _prev.id}, status=status.HTTP_200_OK)
-            return Response({'error': 'این شخص در ترم انتخاب‌شده قبلاً ثبت شده است؛ ثبت دوباره حتی با سطح متفاوت مجاز نیست.', 'duplicate_in_term': True, 'existing_record_id': exact_person.first().id}, status=status.HTTP_409_CONFLICT)
+            return Response({'error': '⚠ این فرد از قبل در لیست پیگیری (جدول بالا) این ترم هست؛ ثبت دوباره حتی با سطح متفاوت مجاز نیست.', 'duplicate_in_term': True, 'existing_record_id': exact_person.first().id}, status=status.HTTP_409_CONFLICT)
 
         normalized_level = ' '.join(str(data.get('class_level') or '').split()).casefold()
         # وقتی کد ملی موجود است، identity_key بالا تشخیص تکرار را انجام می‌دهد؛
@@ -480,6 +491,22 @@ class UnregisteredStudentListView(generics.ListCreateAPIView):
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 
+def _propagate_not_coming(record):
+    """برچسب «فرد کلاً نمی‌آید» روی همهٔ ردیف‌های همان فرد (همان ترم) در جدول ثبت‌نام‌نشده‌ها و بدهکاران یکسان می‌شود."""
+    from .services import _same_person
+    value = bool(record.not_coming)
+    if isinstance(record, UnregisteredStudent):
+        prefix = build_person_key(record.national_code, record.phone, record.first_name, record.last_name) + '|level:'
+        UnregisteredStudent.objects.filter(term=record.term, identity_key__startswith=prefix).exclude(pk=record.pk).exclude(not_coming=value).update(not_coming=value)
+    else:
+        for other in UnregisteredStudent.objects.filter(term=record.term).exclude(not_coming=value):
+            if _same_person(other, record):
+                UnregisteredStudent.objects.filter(pk=other.pk).update(not_coming=value)
+    for other in Debtor.objects.filter(term=record.term).exclude(pk=record.pk if isinstance(record, Debtor) else None).exclude(not_coming=value):
+        if _same_person(other, record):
+            Debtor.objects.filter(pk=other.pk).update(not_coming=value)
+
+
 class UnregisteredStudentDetailView(generics.RetrieveUpdateDestroyAPIView):
     permission_classes = [IsAuthenticated]
     serializer_class = UnregisteredStudentSerializer
@@ -496,7 +523,23 @@ class UnregisteredStudentDetailView(generics.RetrieveUpdateDestroyAPIView):
             return Response(self.get_serializer(instance).data)
         if request.data.get('contacted') is True or str(request.data.get('contacted', '')).lower() in ('1', 'true', 'yes'):
             return Response({'error': 'ثبت تیک تماس فقط با دکمهٔ «پیگیری» یا «جواب نداد» مجاز است؛ تیک موجود را می‌توانید بردارید.'}, status=status.HTTP_400_BAD_REQUEST)
-        return super().update(request, *args, **kwargs)
+        # برگشت به لیست «منتظر ثبت‌نام» (پایین): تاریخ/ساعت جابه‌جایی ثبت می‌شود
+        category_before = self.get_object().followup_category
+        going_down = (
+            request.data.get('followup_category') == UnregisteredStudent.FollowupCategory.WAITING
+            and category_before != UnregisteredStudent.FollowupCategory.WAITING
+        )
+        response = super().update(request, *args, **kwargs)
+        if 'not_coming' in request.data and response.status_code < 300:
+            _propagate_not_coming(self.get_object())
+        if going_down and response.status_code < 300:
+            # برچسب ردیف همراهش به لیست پایین می‌رود (و با برگشت به بالا دوباره برمی‌گردد)
+            UnregisteredStudent.objects.filter(pk=kwargs.get('pk')).update(
+                move_direction='down', moved_at=timezone.now(), category_before_move=category_before,
+            )
+            instance = self.get_object()
+            response.data = self.get_serializer(instance).data
+        return response
 
     def destroy(self, request, *args, **kwargs):
         if not can_edit_menu(request.user, "followups"):
@@ -1258,7 +1301,10 @@ class DebtorDetailView(generics.RetrieveUpdateDestroyAPIView):
             return Response(self.get_serializer(instance).data)
         if request.data.get('contacted') is True or str(request.data.get('contacted', '')).lower() in ('1', 'true', 'yes'):
             return Response({'error': 'ثبت تیک تماس فقط با دکمهٔ «پیگیری» یا «جواب نداد» مجاز است؛ تیک موجود را می‌توانید بردارید.'}, status=status.HTTP_400_BAD_REQUEST)
-        return super().update(request, *args, **kwargs)
+        response = super().update(request, *args, **kwargs)
+        if 'not_coming' in request.data and response.status_code < 300:
+            _propagate_not_coming(self.get_object())
+        return response
 
     def destroy(self, request, *args, **kwargs):
         if not can_edit_menu(request.user, "followups"):
@@ -2192,6 +2238,31 @@ class EmployeeFollowupTermListView(APIView):
         ])
 
 
+class ClearFollowupLabelsView(APIView):
+    """
+    POST {term?}: برداشتن برچسب همهٔ ردیف‌ها در هر دو جدول.
+    - جدول بالا (ثبت‌نام‌نشده‌ها و بدهکاران): برچسب «شهریه نداده/ریزشی» برداشته می‌شود (none)
+    - جدول پایین (منتظر ثبت‌نام): برچسب ردیف‌های برگشته به لیست پایین برداشته می‌شود
+    فقط برچسب عوض می‌شود؛ خودِ افراد، وضعیت و پیگیری‌هایشان دست‌نخورده می‌ماند.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        if not can_edit_menu(request.user, "followups"):
+            return Response({'error': 'دسترسی ندارید'}, status=status.HTTP_403_FORBIDDEN)
+        term_id = request.data.get('term')
+        students = UnregisteredStudent.objects.all()
+        debtors = Debtor.objects.all()
+        if term_id not in (None, ''):
+            students = students.filter(term_id=term_id)
+            debtors = debtors.filter(term_id=term_id)
+        Cat = UnregisteredStudent.FollowupCategory
+        top = students.exclude(followup_category__in=[Cat.WAITING, Cat.NONE]).update(followup_category=Cat.NONE)
+        bottom = students.filter(followup_category=Cat.WAITING).exclude(category_before_move='none').update(category_before_move='none')
+        top_debtors = debtors.exclude(followup_category=Debtor.FollowupCategory.NONE).update(followup_category=Debtor.FollowupCategory.NONE)
+        return Response({'top': top + top_debtors, 'bottom': bottom})
+
+
 class WaitingTransferView(APIView):
     """
     انتقال گروهیِ «منتظر ثبت‌نام» ← «پیگیری ثبت‌نام‌نشده‌ها» در یک درخواست.
@@ -2287,6 +2358,7 @@ class WaitingTransferView(APIView):
         digits = lambda v: ''.join(ch for ch in str(v or '').translate(str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789')) if ch.isdigit())
         moved = already = marked = 0
         failures = []
+        duplicates = []
         batch_marker = f'{self.BATCH_PREFIX}{uuid4().hex}__'
         for raw in rows[:500]:
             raw = raw if isinstance(raw, dict) else {}
@@ -2303,14 +2375,25 @@ class WaitingTransferView(APIView):
                     existing = UnregisteredStudent.objects.filter(term=term, identity_key__startswith=prefix).order_by('-created_at', '-id').first()
                     if existing:
                         already += 1
-                        if existing.status != UnregisteredStudent.Status.REGISTERED and self.NOTE not in (existing.row_description or ''):
-                            existing.row_description = f'{existing.row_description}\n{self.NOTE}\n{batch_marker}'.strip()
-                            existing.save()
-                            marked += 1
+                        if existing.status != UnregisteredStudent.Status.REGISTERED:
+                            if existing.followup_category != UnregisteredStudent.FollowupCategory.WAITING:
+                                # فرد از قبل در لیست بالا هست؛ ثبت دوباره نمی‌شود و فقط هشدار برمی‌گردد (یک فرد = یک جدول)
+                                duplicates.append(label)
+                            else:
+                                if self.NOTE not in (existing.row_description or ''):
+                                    existing.row_description = f'{existing.row_description}\n{self.NOTE}\n{batch_marker}'.strip()
+                                before = existing.category_before_move
+                                existing.followup_category = before if before in ('unpaid', 'dropout', 'none') else UnregisteredStudent.FollowupCategory.DROPOUT
+                                existing.category_before_move = ''
+                                existing.move_direction, existing.moved_at = 'up', timezone.now()
+                                existing.save()
+                                marked += 1
                         continue
                     UnregisteredStudent.objects.create(
                         first_name=first, last_name=last, class_level=level, national_code=national, phone=phone,
                         term=term, row_description=f'{self.NOTE}\n{batch_marker}', gender=gender, submitted_by=request.user,
+                        followup_category=UnregisteredStudent.FollowupCategory.DROPOUT,
+                        move_direction='up', moved_at=timezone.now(),
                     )
                     moved += 1
             except IntegrityError:
@@ -2324,7 +2407,7 @@ class WaitingTransferView(APIView):
                 sync_student_from_lead(first_name=first, last_name=last, phone=phone, national_code=national, language_level=level)
             except Exception:  # noqa: BLE001
                 pass
-        return Response({'moved': moved, 'already': already, 'marked': marked, 'failures': failures})
+        return Response({'moved': moved, 'already': already, 'marked': marked, 'failures': failures, 'duplicates': duplicates})
 
 
 # نام دیگری که core/urls.py شما به آن اشاره می‌کند (همان انتقال گروهی منتظر ثبت‌نام)

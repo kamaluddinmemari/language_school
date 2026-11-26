@@ -6326,7 +6326,14 @@ class RosterNotInClassView(APIView):
             first_name=student.first_name, last_name=student.last_name,
         ).first()
         if existing:
-            return Response({'message': 'قبلاً به ثبت‌نام‌نشده‌ها منتقل شده است', 'id': existing.id, 'already': True})
+            return Response({'error': f'⚠ «{student.first_name} {student.last_name}» از قبل در لیست پیگیری است؛ ثبت دوباره انجام نشد', 'message': 'قبلاً به ثبت‌نام‌نشده‌ها منتقل شده است', 'id': existing.id, 'already': True, 'duplicate_in_top': True}, status=status.HTTP_409_CONFLICT)
+        from leads.models import build_person_key as _bpk
+        _prefix = _bpk(student.national_code or '', student.phone or '', student.first_name, student.last_name) + '|level:'
+        _top = UnregisteredStudent.objects.filter(
+            term=slot.term, identity_key__startswith=_prefix, status=UnregisteredStudent.Status.TRACKING,
+        ).exclude(followup_category=UnregisteredStudent.FollowupCategory.WAITING).first()
+        if _top:
+            return Response({'error': f'⚠ «{student.first_name} {student.last_name}» از قبل در لیست پیگیری است؛ ثبت دوباره انجام نشد', 'id': _top.id, 'already': True, 'duplicate_in_top': True}, status=status.HTTP_409_CONFLICT)
         try:
             with transaction.atomic():
                 item = UnregisteredStudent.objects.create(
@@ -6335,6 +6342,7 @@ class RosterNotInClassView(APIView):
                     phone=student.phone or '', term=slot.term, is_misplaced=True, misplaced_from_slot=slot,
                     gender=student.gender or {'girls': 'female', 'boys': 'male'}.get(slot.gender, ''),
                     submitted_by=request.user,
+                    followup_category=UnregisteredStudent.FollowupCategory.UNPAID,
                 )
         except IntegrityError:
             return Response({'error': 'این فرد قبلاً با همین مشخصات در ثبت‌نام‌نشده‌های این ترم ثبت شده است'}, status=status.HTTP_409_CONFLICT)
@@ -6407,10 +6415,17 @@ class RosterFollowupTransferView(APIView):
                     if existing.attendance_transfer == 'never_came' and mode == 'attending' and existing.misplaced_from_slot_id != slot.pk:
                         if apply_found_elsewhere(existing, slot, request.user):
                             return Response({'message': f'«{full_name}» قبلاً «کلاً نیامده» ثبت شده بود؛ در این کلاس پیدا شد و توضیح جابجایی (زرد) ثبت شد', 'id': existing.id, 'already': False, 'mode': mode, 'found_elsewhere': True})
-                    already = existing.attendance_transfer == mode
-                    if existing.attendance_transfer == 'never_came' and mode != 'never_came':
-                        return Response({'message': f'«{full_name}» قبلاً به‌عنوان «کلاً نیامده» در لیست پیگیری است', 'id': existing.id, 'already': True, 'mode': mode})
+                    if existing.followup_category != UnregisteredStudent.FollowupCategory.WAITING:
+                        # فرد از قبل در لیست بالا (پیگیری) هست: ثبت دوباره نمی‌شود و هشدار می‌دهیم
+                        return Response({'error': f'⚠ «{full_name}» از قبل در لیست پیگیری است؛ ثبت دوباره انجام نشد', 'message': f'«{full_name}» از قبل در لیست پیگیری است', 'id': existing.id, 'already': True, 'duplicate_in_top': True, 'mode': mode}, status=status.HTTP_409_CONFLICT)
+                    already = False
+                    existing.category_before_move = ''
+                    existing.move_direction, existing.moved_at = 'up', timezone.now()
                     existing.attendance_transfer = mode
+                    existing.followup_category = (
+                        UnregisteredStudent.FollowupCategory.DROPOUT
+                        if mode == 'never_came' else UnregisteredStudent.FollowupCategory.UNPAID
+                    )
                     if mode == 'never_came':
                         existing.misplaced_from_slot = slot
                         if NEVER_CAME_NOTE not in (existing.row_description or ''):
@@ -6432,6 +6447,10 @@ class RosterFollowupTransferView(APIView):
                     phone=student.phone or '', term=slot.term,
                     gender=student.gender or {'girls': 'female', 'boys': 'male'}.get(slot.gender, ''),
                     submitted_by=request.user, attendance_transfer=mode, row_description=note,
+                    followup_category=(
+                        UnregisteredStudent.FollowupCategory.DROPOUT
+                        if mode == 'never_came' else UnregisteredStudent.FollowupCategory.UNPAID
+                    ),
                     **({'reported_slot': slot} if mode == 'attending' else ({'misplaced_from_slot': slot} if mode == 'never_came' else {'is_misplaced': True, 'misplaced_from_slot': slot})),
                 )
                 if mode == 'never_came':
@@ -7452,6 +7471,7 @@ def build_term_registered_rows(term):
                 'payment_verified': True, 'is_carryover': False, 'carryover_confirmed': False,
                 'sources': [], 'has_enrollment': False, 'is_confirmed': False, 'registered_at': '', 'level': '', 'slot_id': None, 'class_number': None,
                 'day': '', 'day_type': '', 'time': '', 'teacher': '', 'has_class': False,
+                'followup_category': '', 'followup_label': '',
             }
             rows[key] = row
             order.append(key)
@@ -7502,6 +7522,8 @@ def build_term_registered_rows(term):
             'student_name': f'{u.first_name} {u.last_name}'.strip(), 'national_code': u.national_code or '', 'phone': u.phone or '',
             'student_gender': u.gender or '',
             'registered_at': u.registered_at_jalali or '',
+            'followup_category': u.followup_category or '',
+            'followup_label': u.get_followup_category_display() if u.followup_category and u.followup_category != 'none' else '',
         }, slot=u.reported_slot, fallback_level=u.class_level or '')
 
     # ۳) ورودی‌های جدید (لیست انتظار) که ثبت‌نام شده‌اند
@@ -7567,6 +7589,206 @@ def build_term_registered_rows(term):
     return result
 
 
+STUDENT_STATUS_LABELS = {
+    'registered': 'ثبت‌نام کرده',
+    'unpaid': 'شهریه نداده',
+    'not_come': 'این ترم نیامده',
+    'never_coming': 'کلاً نمی‌آید',
+    'waiting': 'منتظر ثبت‌نام',
+}
+
+
+def _person_identity_sets():
+    return {'code_name': set(), 'phone_name': set(), 'name_only': set()}
+
+
+def _person_identity_add(bucket, code='', phone='', name=''):
+    code, phone, name = _wl_digits(code), _wl_digits(phone)[-10:], _wl_name(name)
+    if code and name:
+        bucket['code_name'].add((code, name))
+    if phone and name:
+        bucket['phone_name'].add((phone, name))
+    if not code and not phone and name:
+        bucket['name_only'].add(name)
+
+
+def _person_identity_match(bucket, code='', phone='', name=''):
+    """تطبیق فرد: اگر کد ملی دارد باید «نام و کد ملی» هر دو یکی باشد؛ در نبود کد ملی، «موبایل + نام»؛ در نبود هر دو فقط نام."""
+    code, phone, name = _wl_digits(code), _wl_digits(phone)[-10:], _wl_name(name)
+    if not name:
+        return False
+    if code and (code, name) in bucket['code_name']:
+        return True
+    if phone and (phone, name) in bucket['phone_name']:
+        return True
+    if not code and not phone and name in bucket['name_only']:
+        return True
+    return False
+
+
+def _person_identity_bucket_for_record(record):
+    bucket = _person_identity_sets()
+    _person_identity_add(bucket, record.get('national_code'), record.get('phone'), record.get('name'))
+    return bucket
+
+
+def _previous_term_of(term):
+    ordered = list(Term.objects.order_by('start_date', 'id'))
+    ids = [t.id for t in ordered]
+    if term.id not in ids:
+        return None
+    idx = ids.index(term.id)
+    return ordered[idx - 1] if idx > 0 else None
+
+
+def annotate_registered_people_rows(term, rows):
+    """
+    به هر ردیف «وضعیت دانش‌آموز» (registered | unpaid | never_coming | not_come)، «جدید بودن» (در ترم قبل نبوده)،
+    «استاد ترم قبل» و «استاد ترم جاری» اضافه می‌کند. همه‌چیز در هر درخواست زنده از دیتابیس محاسبه می‌شود
+    تا با هر تغییر در پیگیری‌ها/ثبت‌نام‌ها به‌صورت خودکار به‌روز بماند.
+    """
+    from leads.models import UnregisteredStudent, Debtor
+
+    # وضعیت نهایی از ترکیب «دو منبع زنده» محاسبه می‌شود (در هر درخواست از دیتابیس):
+    #   ۱) «وضعیت دانش‌آموز»: ثبت‌نام قطعی در کلاسِ همین ترم (انتقالیِ هنوز قطعی‌نشده ثبت‌نام‌شده نیست) ← ثبت‌نام کرده
+    #   ۲) جدول بالای «پیگیری» (ثبت‌نام‌نشده‌ها/بدهکاران در حال پیگیری): اگر ثبت‌نام قطعی ندارد و اسمش آنجاست ←
+    #      «شهریه نداده» (زرد)، یا اگر «فرد کلاً نمی‌آید»/«کلاً این ترم سر کلاس نبوده» خورده ← «کلاً نمی‌آید» (خاکستری)
+    #   هر کسی که نه ثبت‌نام قطعی دارد و نه در جدول پیگیری است ← این ترم نیامده
+    # رکوردِ پیگیریِ «ثبت‌نام شد/تسویه‌شده» دیگر فرد را شهریه‌نداده نشان نمی‌دهد.
+    unpaid, never = _person_identity_sets(), _person_identity_sets()
+    for u in UnregisteredStudent.objects.filter(
+        term_id=term.id, status=UnregisteredStudent.Status.TRACKING,
+    ).exclude(followup_category=UnregisteredStudent.FollowupCategory.WAITING).values(
+        'national_code', 'phone', 'first_name', 'last_name', 'followup_category', 'not_coming',
+    ):
+        bucket = never if u['not_coming'] or u['followup_category'] == UnregisteredStudent.FollowupCategory.DROPOUT else unpaid
+        _person_identity_add(bucket, u['national_code'], u['phone'], f"{u['first_name']} {u['last_name']}")
+    for d in Debtor.objects.filter(term_id=term.id).select_related('student'):
+        # جدول بالای پیگیری: بدهکارِ تسویه‌نشده که «منتظر ثبت‌نامِ انتقالی» نیست
+        if d.status != Debtor.Status.PENDING or d.awaiting_registration:
+            continue
+        bucket = never if (d.not_coming or d.followup_category == Debtor.FollowupCategory.DROPOUT) else unpaid
+        code = getattr(d.student, 'national_code', '') if d.student_id else ''
+        _person_identity_add(bucket, code, d.phone, f'{d.first_name} {d.last_name}')
+
+    # شناسهٔ همان رکوردی را که فرم بالایی پیگیری استفاده می‌کند نیز به ردیف بده؛
+    # دکمهٔ مدیریت کلاس باید دقیقاً همان PATCH فرم پیگیری را صدا بزند.
+    followup_records = []
+    for u in UnregisteredStudent.objects.filter(
+        term_id=term.id, status=UnregisteredStudent.Status.TRACKING,
+    ).exclude(followup_category=UnregisteredStudent.FollowupCategory.WAITING).values(
+        'id', 'national_code', 'phone', 'first_name', 'last_name', 'followup_category', 'not_coming',
+    ):
+        followup_records.append({
+            'id': u['id'], 'type': 'unregistered_student', 'national_code': u['national_code'],
+            'phone': u['phone'], 'name': f"{u['first_name']} {u['last_name']}",
+            'not_coming': u['not_coming'], 'followup_category': u['followup_category'],
+        })
+    for d in Debtor.objects.filter(term_id=term.id).select_related('student'):
+        if d.status != Debtor.Status.PENDING or d.awaiting_registration:
+            continue
+        followup_records.append({
+            'id': d.id, 'type': 'debtor',
+            'student_id': d.student_id,
+            'national_code': getattr(d.student, 'national_code', '') if d.student_id else '',
+            'phone': d.phone, 'name': f'{d.first_name} {d.last_name}',
+            'not_coming': d.not_coming, 'followup_category': d.followup_category,
+        })
+
+    followup_by_student, followup_by_identity = {}, {}
+    for _i, _rec in enumerate(followup_records):
+        if _rec.get('student_id'):
+            followup_by_student.setdefault(str(_rec['student_id']), []).append(_i)
+        _rc, _rp, _rn = _wl_digits(_rec.get('national_code')), _wl_digits(_rec.get('phone'))[-10:], _wl_name(_rec.get('name'))
+        if _rn:
+            if _rc:
+                followup_by_identity.setdefault(('c', _rc, _rn), []).append(_i)
+            if _rp:
+                followup_by_identity.setdefault(('p', _rp, _rn), []).append(_i)
+            if not _rc and not _rp:
+                followup_by_identity.setdefault(('n', _rn), []).append(_i)
+
+    prev_term = _previous_term_of(term)
+    prev_keys, prev_teacher = set(), {}
+    if prev_term:
+        # داده‌ی ترم قبل تقریباً ثابت است ولی ساختنش سنگین است و فهرست هر ۱۰ ثانیه دوباره گرفته می‌شود؛ ۲ دقیقه کش می‌شود.
+        import time as _time
+        _cache = globals().setdefault('_PREV_TERM_ROWS_CACHE', {})
+        _hit = _cache.get(prev_term.id)
+        if _hit and _time.time() - _hit[0] < 120:
+            prev_keys, prev_teacher = _hit[1], _hit[2]
+        else:
+            for prow in build_term_registered_rows(prev_term):
+                if _wl_registration_state(prow) == 'none':
+                    continue
+                for key in _intake_keys(prow):
+                    prev_keys.add(key)
+                    teacher = prow.get('teacher') if prow.get('has_class') else ''
+                    if teacher and (key not in prev_teacher or prow.get('is_confirmed')):
+                        prev_teacher[key] = teacher
+            _cache[prev_term.id] = (_time.time(), prev_keys, prev_teacher)
+
+    for row in rows:
+        state = _wl_registration_state(row)
+        code, phone, name = row.get('national_code'), row.get('phone'), row.get('student_name')
+        # «فرد کلاً نمی‌آید» نتیجهٔ نهایی پیگیری است و باید حتی اگر برای او
+        # ردیف ثبت‌نام/پرداختِ ناقص در کلاس وجود داشته باشد، برچسب زرد را کنار بزند.
+        if _person_identity_match(never, code, phone, name):
+            status_key = 'never_coming'
+        elif row.get('waiting_only'):
+            status_key = 'waiting'
+        elif _person_identity_match(unpaid, code, phone, name):
+            status_key = 'unpaid'
+        elif state in ('registered', 'pending_payment'):
+            status_key = 'registered'
+        else:
+            status_key = 'not_come'
+        row['student_status'] = status_key
+        row['student_status_label'] = STUDENT_STATUS_LABELS[status_key]
+        # ایندکس‌شده: قبلاً برای هر ردیف همهٔ رکوردهای پیگیری پیمایش و برایشان set ساخته می‌شد (O(ردیف × رکورد)).
+        row_keys = []
+        _c, _p, _n = _wl_digits(code), _wl_digits(phone)[-10:], _wl_name(name)
+        if _n:
+            if _c:
+                row_keys.append(('c', _c, _n))
+            if _p:
+                row_keys.append(('p', _p, _n))
+            if not _c and not _p:
+                row_keys.append(('n', _n))
+        candidate_idx = set()
+        if row.get('student_id') is not None:
+            candidate_idx.update(followup_by_student.get(str(row.get('student_id')), ()))
+        for _key in row_keys:
+            candidate_idx.update(followup_by_identity.get(_key, ()))
+        exact_followup = None
+        for _idx in sorted(candidate_idx):
+            record = followup_records[_idx]
+            if record['not_coming'] or record['followup_category'] == (
+                UnregisteredStudent.FollowupCategory.DROPOUT
+                if record['type'] == 'unregistered_student'
+                else Debtor.FollowupCategory.DROPOUT
+            ):
+                continue
+            exact_followup = record
+            break
+        row['followup_record_id'] = exact_followup['id'] if exact_followup else None
+        row['followup_record_type'] = exact_followup['type'] if exact_followup else None
+        keys = _intake_keys(row)
+        row['is_new'] = bool(prev_term) and not any(k in prev_keys for k in keys)
+        row['current_teacher'] = row.get('teacher') if row.get('has_class') else ''
+        row['previous_teacher'] = next((prev_teacher[k] for k in keys if k in prev_teacher), '')
+    return {
+        'previous_term': {'id': prev_term.id, 'title': prev_term.title} if prev_term else None,
+        'total': len(rows),
+        'registered': sum(1 for r in rows if r['student_status'] == 'registered'),
+        'unpaid': sum(1 for r in rows if r['student_status'] == 'unpaid'),
+        'not_come': sum(1 for r in rows if r['student_status'] == 'not_come'),
+        'never_coming': sum(1 for r in rows if r['student_status'] == 'never_coming'),
+        'waiting': sum(1 for r in rows if r['student_status'] == 'waiting'),
+        'new': sum(1 for r in rows if r['is_new']),
+    }
+
+
 class TermRegisteredPeopleView(APIView):
     """
     GET ?term=<id>: فهرست یکپارچهٔ «همهٔ افرادی که در این ترم، از هر مسیری، ثبت‌نام کرده‌اند».
@@ -7588,9 +7810,48 @@ class TermRegisteredPeopleView(APIView):
             return Response({'error': 'ترم پیدا نشد'}, status=status.HTTP_404_NOT_FOUND)
 
         # منبع این فهرست خود ثبت‌نام‌های کلاس همان ترم است؛ آرشیو ریزشی نباید
-        # افراد منتظر ثبت‌نام را حذف یا جایگزین کند.
+        # افراد منتظر ثبت‌نام را حذف یا جایگزین کند. استثنا: انتقالی‌های منتظر
+        # ثبت‌نامی که در فهرست پیگیری ثبت‌نام‌نشده‌ها «فرد کلاً نمی‌آید» خورده‌اند.
         reference = None
         result_rows = build_term_registered_rows(term)
+        from leads.models import UnregisteredStudent
+        not_coming_rows = list(UnregisteredStudent.objects.filter(not_coming=True).values(
+            'national_code', 'phone', 'first_name', 'last_name',
+        ))
+        not_coming_codes, not_coming_phone_names, not_coming_names = set(), set(), set()
+        for person in not_coming_rows:
+            code = _wl_digits(person.get('national_code'))
+            phone = _wl_digits(person.get('phone'))[-10:]
+            name = _wl_name(f"{person.get('first_name') or ''} {person.get('last_name') or ''}")
+            if code:
+                not_coming_codes.add(code)
+            if phone and name:
+                not_coming_phone_names.add((phone, name))
+            if not code and not phone and name:
+                not_coming_names.add(name)
+
+        def marked_not_coming(row):
+            code = _wl_digits(row.get('national_code'))
+            phone = _wl_digits(row.get('phone'))[-10:]
+            name = _wl_name(row.get('student_name'))
+            return bool(
+                (code and code in not_coming_codes)
+                or (phone and name and (phone, name) in not_coming_phone_names)
+                or (not code and not phone and name and name in not_coming_names)
+            )
+
+        if not_coming_rows:
+            result_rows = [
+                row for row in result_rows
+                if not (
+                    row.get('is_carryover')
+                    and not row.get('carryover_confirmed')
+                    and marked_not_coming(row)
+                )
+            ]
+        # افراد «منتظر ثبت‌نام» جدول پایینی پیگیری که هنوز هیچ ثبت‌نام/انتقالی در این ترم ندارند، تا امروز در این فهرست
+        # نبودند و سرچ هم نمی‌شدند؛ اینجا با وضعیت «این ترم نیامده» (یا وضعیت پیگیری‌شان) به فهرست اضافه می‌شوند.
+        result_rows.extend(self._waiting_only_rows(request, term, result_rows))
         student_ids = [row.get('student_id') for row in result_rows if row.get('student_id')]
         national_codes = [row.get('national_code') for row in result_rows if row.get('national_code')]
         users = get_user_model().objects.filter(role='student').filter(Q(id__in=student_ids) | Q(national_code__in=national_codes)).values('id', 'national_code', 'gender')
@@ -7604,6 +7865,7 @@ class TermRegisteredPeopleView(APIView):
             if lvl not in age_cache:
                 age_cache[lvl] = (infer_age_group_from_level(lvl) or '') if lvl else ''
             row['age_group'] = age_cache[lvl]
+        status_summary = annotate_registered_people_rows(term, result_rows)
         class_summary = {}
         for slot in ClassSlot.objects.filter(term_id=term.id):
             age_group = infer_age_group_from_level(slot.assigned_level or '') or ''
@@ -7611,12 +7873,192 @@ class TermRegisteredPeopleView(APIView):
             item['classes'] += 1
             item['capacity'] += slot.capacity or 0
         return Response({'term': term.id, 'count': len(result_rows), 'rows': result_rows, 'class_summary': class_summary,
+                         'status_summary': status_summary,
                          'confirmed_count': sum(1 for row in result_rows if row.get('is_confirmed')),
                          'pending_payment_count': sum(1 for row in result_rows if row.get('has_enrollment') and not row.get('payment_verified')),
                          'waiting_count': sum(1 for row in result_rows if not row.get('has_enrollment')),
                          'reference_list_id': reference.saved_list_id if reference else None,
                          'reference_list_name': reference.saved_list.name if reference else '',
                          'count_basis': 'فهرست ثبت‌نام کلاس‌های همان ترم'})
+
+    _WAITING_CACHE = {}
+
+    def _waiting_only_rows(self, request, term, existing_rows):
+        import time as _time
+        cached = self._WAITING_CACHE.get(term.id)
+        if cached and _time.time() - cached[0] < 45:
+            waiting = cached[1]
+        else:
+            waiting = []
+            try:
+                class _Req:  # درخواست سبک برای استفادهٔ داخلی از منطق «لیست منتظر ثبت‌نام»
+                    pass
+                fake = _Req()
+                fake.user = request.user
+                fake.query_params = {'term': str(term.id), 'state': 'waiting'}
+                response = TermWaitingListView().get(fake)
+                waiting = list((getattr(response, 'data', None) or {}).get('rows') or [])
+            except Exception:
+                waiting = []
+            self._WAITING_CACHE[term.id] = (_time.time(), waiting)
+        if not waiting:
+            return []
+        known = _person_identity_sets()
+        known_ids = set()
+        for row in existing_rows:
+            _person_identity_add(known, row.get('national_code'), row.get('phone'), row.get('student_name'))
+            if row.get('student_id'):
+                known_ids.add(row['student_id'])
+        extra = []
+        for item in waiting:
+            if item.get('state') != 'waiting' or item.get('not_coming'):
+                continue
+            if item.get('student_id') and item['student_id'] in known_ids:
+                continue
+            if _person_identity_match(known, item.get('national_code'), item.get('phone'), item.get('student_name')):
+                continue
+            _person_identity_add(known, item.get('national_code'), item.get('phone'), item.get('student_name'))
+            source = 'منتظر ثبت‌نام (لیست پایینی پیگیری)'
+            extra.append({
+                'key': f"w:{item.get('key') or item.get('student_id') or len(extra)}",
+                'student_id': item.get('student_id'), 'student_name': item.get('student_name') or '',
+                'national_code': item.get('national_code') or '', 'phone': item.get('phone') or '',
+                'student_gender': item.get('gender') or '', 'payment_verified': False, 'is_carryover': False, 'carryover_confirmed': False,
+                'sources': [source], 'sources_text': source, 'has_enrollment': False, 'is_confirmed': False, 'registered_at': '',
+                'level': item.get('previous_level') or '—', 'slot_id': None, 'class_number': None, 'day': '', 'day_type': '', 'time': '',
+                'teacher': '', 'has_class': False, 'followup_category': item.get('followup_category') or '',
+                'followup_label': item.get('followup_label') or '', 'registration_state': 'none', 'waiting_only': True,
+            })
+        return extra
+
+
+class TermRegisteredPersonNotComingView(APIView):
+    """ثبت «فرد این ترم نمی‌آید» از روی ردیف شهریه‌نداده‌های فهرست ثبت‌نام‌شده‌ها."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        if not (can_edit_menu(request.user, 'class-management') or can_edit_menu(request.user, 'followups')):
+            return Response({'error': 'دسترسی ویرایش ندارید'}, status=status.HTTP_403_FORBIDDEN)
+        term_id = request.data.get('term')
+        term = Term.objects.filter(pk=term_id).first() if term_id else None
+        if not term:
+            return Response({'error': 'ترم پیدا نشد'}, status=status.HTTP_404_NOT_FOUND)
+
+        student_id = request.data.get('student_id')
+        student = get_user_model().objects.filter(pk=student_id, role='student').first() if student_id else None
+        first_name = (getattr(student, 'first_name', '') or request.data.get('first_name') or '').strip()
+        last_name = (getattr(student, 'last_name', '') or request.data.get('last_name') or '').strip()
+        if not (first_name or last_name):
+            # ردیف‌هایی که فقط «نام و نام‌خانوادگی» یکجا دارند
+            parts = str(request.data.get('student_name') or '').split(None, 1)
+            first_name = parts[0] if parts else ''
+            last_name = parts[1] if len(parts) > 1 else ''
+        national_code = getattr(student, 'national_code', '') or request.data.get('national_code') or ''
+        phone = getattr(student, 'phone', '') or request.data.get('phone') or ''
+        if not (student or first_name or last_name or national_code or phone):
+            return Response({'error': 'مشخصات فرد ارسال نشده است'}, status=status.HTTP_400_BAD_REQUEST)
+
+        # همان رکوردی را پیدا می‌کنیم که وضعیت «شهریه نداده» را ساخته؛ سپس helper فعلی
+        # دکمهٔ فرم پیگیری را صدا می‌زنیم تا هر دو جدول هم‌هویت هماهنگ شوند.
+        from leads.models import Debtor, UnregisteredStudent
+        from leads.services import _same_person
+        from leads.views import _propagate_not_coming
+
+        # مسیر اصلی دکمهٔ مدیریت کلاس: شناسهٔ دقیق همان رکورد فرم پیگیری را
+        # دریافت می‌کند، اما با مجوز مدیریت کلاس اجرا می‌شود و دقیقاً همان
+        # ذخیره‌سازی و propagation دکمهٔ «فرد کلاً نمی‌آید» را انجام می‌دهد.
+        exact_type = str(request.data.get('followup_record_type') or '').strip()
+        exact_id = request.data.get('followup_record_id')
+        if exact_type in ('unregistered_student', 'debtor') and exact_id:
+            model = UnregisteredStudent if exact_type == 'unregistered_student' else Debtor
+            record_filter = {'pk': exact_id, 'term': term}
+            if exact_type == 'unregistered_student':
+                record_filter['status'] = UnregisteredStudent.Status.TRACKING
+            else:
+                record_filter.update({'status': Debtor.Status.PENDING, 'awaiting_registration': False})
+            exact_record = model.objects.filter(**record_filter).first()
+            if not exact_record:
+                return Response({'error': 'رکورد پیگیری این فرد پیدا نشد'}, status=status.HTTP_404_NOT_FOUND)
+            if exact_record.followup_category == (
+                UnregisteredStudent.FollowupCategory.DROPOUT
+                if exact_type == 'unregistered_student' else Debtor.FollowupCategory.DROPOUT
+            ):
+                return Response({'error': 'این رکورد از نوع «کلاً این ترم سر کلاس نبوده» است'}, status=status.HTTP_400_BAD_REQUEST)
+            if not exact_record.not_coming:
+                exact_record.not_coming = True
+                exact_record.save(update_fields=['not_coming', 'updated_at'])
+            _propagate_not_coming(exact_record)
+            # همان فرد ممکن است در جدول پیگیری رکورد دیگری هم داشته باشد که با تطبیق «وضعیت دانش‌آموز»
+            # (کد ملی/موبایل+نام) هم‌هویت است ولی _propagate_not_coming آن را نگرفته؛ اگر بماند ردیف زرد می‌ماند.
+            exact_bucket = _person_identity_sets()
+            _person_identity_add(
+                exact_bucket,
+                getattr(getattr(exact_record, 'student', None), 'national_code', '') or getattr(exact_record, 'national_code', ''),
+                exact_record.phone, f'{exact_record.first_name} {exact_record.last_name}',
+            )
+            sweep = list(UnregisteredStudent.objects.filter(
+                term=term, status=UnregisteredStudent.Status.TRACKING, not_coming=False,
+            ).exclude(followup_category__in=(UnregisteredStudent.FollowupCategory.WAITING, UnregisteredStudent.FollowupCategory.DROPOUT)))
+            sweep += list(Debtor.objects.filter(
+                term=term, status=Debtor.Status.PENDING, awaiting_registration=False, not_coming=False,
+            ).exclude(followup_category=Debtor.FollowupCategory.DROPOUT).select_related('student'))
+            for other in sweep:
+                other_code = getattr(getattr(other, 'student', None), 'national_code', '') or getattr(other, 'national_code', '')
+                if _person_identity_match(exact_bucket, other_code, other.phone, f'{other.first_name} {other.last_name}'):
+                    other.not_coming = True
+                    other.save(update_fields=['not_coming', 'updated_at'])
+                    _propagate_not_coming(other)
+            return Response({'message': 'برچسب «فرد کلاً نمی‌آید» ثبت شد', 'term': term.id,
+                             'followup_record_id': exact_record.id, 'followup_record_type': exact_type})
+
+        def same_requested_person(item):
+            if student and _same_person(item, student):
+                return True
+            item_code = _wl_digits(getattr(item, 'national_code', '') or getattr(getattr(item, 'student', None), 'national_code', ''))
+            wanted_code = _wl_digits(national_code)
+            item_phone = _wl_digits(getattr(item, 'phone', ''))[-10:]
+            wanted_phone = _wl_digits(phone)[-10:]
+            item_name = _wl_name(f'{getattr(item, "first_name", "")} {getattr(item, "last_name", "")}')
+            wanted_name = _wl_name(f'{first_name} {last_name}')
+            return bool(
+                wanted_name and item_name == wanted_name and (
+                    (wanted_code and item_code == wanted_code)
+                    or (wanted_phone and item_phone == wanted_phone)
+                    or (not wanted_code and not wanted_phone)
+                )
+            )
+
+        candidates = []
+        unregistered_qs = UnregisteredStudent.objects.filter(
+            term=term, status=UnregisteredStudent.Status.TRACKING,
+        ).exclude(followup_category=UnregisteredStudent.FollowupCategory.WAITING)
+        candidates.extend(item for item in unregistered_qs if same_requested_person(item))
+
+        debtor_qs = Debtor.objects.filter(term=term, status=Debtor.Status.PENDING, awaiting_registration=False).select_related('student')
+        candidates.extend(item for item in debtor_qs if same_requested_person(item))
+
+        unique = []
+        seen = set()
+        for item in candidates:
+            if item.pk not in seen:
+                seen.add(item.pk)
+                unique.append(item)
+        if not unique:
+            return Response({'error': 'رکورد شهریه‌ندادهٔ این فرد در فرم پیگیری پیدا نشد'}, status=status.HTTP_404_NOT_FOUND)
+
+        # در فرم پیگیری، دکمهٔ «فرد کلاً نمی‌آید» برای هر ردیفِ غیرریزش قابل‌اجراست؛
+        # حتی اگر دستهٔ داخلی ردیف «بدون برچسب» باشد ولی وضعیت نمایشی آن شهریه‌نداده باشد.
+        actionable = [item for item in unique if item.followup_category not in (
+            UnregisteredStudent.FollowupCategory.DROPOUT if isinstance(item, UnregisteredStudent) else Debtor.FollowupCategory.DROPOUT,
+        )]
+        if not actionable:
+            return Response({'error': 'رکورد قابل پیگیری برای این فرد پیدا نشد'}, status=status.HTTP_400_BAD_REQUEST)
+        for item in actionable:
+            if not item.not_coming:
+                item.not_coming = True
+                item.save(update_fields=['not_coming', 'updated_at'])
+            _propagate_not_coming(item)
+        return Response({'message': 'برچسب «فرد کلاً نمی‌آید» ثبت شد', 'term': term.id, 'student_id': student.id if student else None})
 
 
 # ---------------------------------------------------------------------------
@@ -8101,6 +8543,25 @@ class TermWaitingListView(APIView):
             )
         current_rows = build_term_registered_rows(current_term)
 
+        # افرادی که از لیست بالا به «منتظر ثبت‌نام» برگشته‌اند ولی در ترم قبل/آرشیو مرجع نبوده‌اند هم باید در لیست پایین دیده شوند
+        previous_total = len(previous_rows)
+        from leads.models import UnregisteredStudent as _US
+        _known = _person_identity_sets()
+        for _row in previous_rows:
+            _person_identity_add(_known, _row.get('national_code'), _row.get('phone'), _row.get('student_name'))
+        for _u in _US.objects.filter(
+            term=current_term, status=_US.Status.TRACKING, followup_category=_US.FollowupCategory.WAITING, not_coming=False,
+        ):
+            _name = f'{_u.first_name} {_u.last_name}'.strip()
+            if _person_identity_match(_known, _u.national_code, _u.phone, _name):
+                continue
+            _person_identity_add(_known, _u.national_code, _u.phone, _name)
+            previous_rows.append({
+                'key': f'u{_u.id}', 'student_id': None, 'student_name': _name, 'national_code': _u.national_code or '',
+                'phone': _u.phone or '', 'class_number': None, 'level': _u.class_level or '', 'day': '', 'time': '', 'teacher': '',
+                'sources_text': 'برگشته از لیست پیگیری', 'student_gender': _u.gender or '',
+            })
+
         cur_ids, cur_codes, cur_phone_names, cur_names_only = set(), set(), set(), set()
         cur_by = {}
         for row in current_rows:
@@ -8181,9 +8642,10 @@ class TermWaitingListView(APIView):
         # فهرست پایینی نیستند؛ فهرست بالایی پیگیری با برچسب قرمز آن‌ها را نگه می‌دارد.
         from leads.models import UnregisteredStudent
         moved_codes, moved_pn, moved_names = set(), set(), set()
+        waiting_categories = {}
         for u in UnregisteredStudent.objects.filter(
             term=current_term, status=UnregisteredStudent.Status.TRACKING,
-        ).exclude(attendance_transfer=''):
+        ).exclude(followup_category=UnregisteredStudent.FollowupCategory.WAITING):  # هر فردِ حاضر در لیست بالا؛ یک فرد فقط در یک جدول
             u_nc, u_ph, u_nm = _wl_digits(u.national_code), _wl_digits(u.phone)[-10:], _wl_name(f'{u.first_name} {u.last_name}')
             if u_nc:
                 moved_codes.add(u_nc)
@@ -8191,6 +8653,35 @@ class TermWaitingListView(APIView):
                 moved_pn.add((u_ph, u_nm))
             if not u_nc and not u_ph and u_nm:
                 moved_names.add(u_nm)
+        for u in UnregisteredStudent.objects.filter(
+            term=current_term, status=UnregisteredStudent.Status.TRACKING,
+            followup_category=UnregisteredStudent.FollowupCategory.WAITING,
+        ):
+            category = (u.followup_category or '').strip()
+            stamp = (u.moved_at_jalali or '') if u.move_direction == 'down' else ''
+            before = (u.category_before_move or '').strip()
+            if category != UnregisteredStudent.FollowupCategory.WAITING:
+                payload = (category, u.get_followup_category_display() if category else '', '')
+            elif before == 'none':
+                payload = ('none', '', stamp)  # برچسب برداشته شده
+            elif before == 'unpaid':
+                payload = ('unpaid', 'فرد هنوز شهریه پرداخت نکرده است', stamp)
+            else:
+                payload = ('dropout', 'فرد کلاً این ترم سر کلاس نبوده', stamp)
+            u_nc, u_ph, u_nm = _wl_digits(u.national_code), _wl_digits(u.phone)[-10:], _wl_name(f'{u.first_name} {u.last_name}')
+            if u_nc:
+                waiting_categories[('nc', u_nc)] = payload
+            if u_ph and u_nm:
+                waiting_categories[('pn', u_ph, u_nm)] = payload
+            if not u_nc and not u_ph and u_nm:
+                waiting_categories[('nm', u_nm)] = payload
+
+        not_coming_ids = _person_identity_sets()
+        for _u in UnregisteredStudent.objects.filter(term=current_term, not_coming=True):
+            _person_identity_add(not_coming_ids, _u.national_code, _u.phone, f'{_u.first_name} {_u.last_name}')
+        from leads.models import Debtor as _Debtor
+        for _d in _Debtor.objects.filter(term=current_term, not_coming=True).select_related('student'):
+            _person_identity_add(not_coming_ids, getattr(_d.student, 'national_code', '') if _d.student_id else '', _d.phone, f'{_d.first_name} {_d.last_name}')
 
         def moved_to_followup(prev):
             nc, ph, nm = _wl_digits(prev.get('national_code')), _wl_digits(prev.get('phone'))[-10:], _wl_name(prev.get('student_name'))
@@ -8211,6 +8702,10 @@ class TermWaitingListView(APIView):
                 continue
             if want == 'registered' and state == 'waiting':
                 continue
+            nc, ph, nm = _wl_digits(prev.get('national_code')), _wl_digits(prev.get('phone'))[-10:], _wl_name(prev.get('student_name'))
+            followup_payload = waiting_categories.get(('nc', nc)) if nc else None
+            followup_payload = followup_payload or (waiting_categories.get(('pn', ph, nm)) if ph and nm else None)
+            followup_payload = followup_payload or (waiting_categories.get(('nm', nm)) if not nc and not ph and nm else None)
             item = {
                 'key': prev.get('key') or f"s{prev.get('student_id')}",
                 'student_id': prev.get('student_id'),
@@ -8233,6 +8728,10 @@ class TermWaitingListView(APIView):
                 'current_teacher': cur.get('teacher') if cur else '',
                 'registered_at': cur.get('registered_at') if cur else '',
                 'registered_via': cur.get('sources_text') if cur else '',
+                'followup_category': followup_payload[0] if followup_payload else '',
+                'followup_label': followup_payload[1] if followup_payload else '',
+                'moved_at_jalali': followup_payload[2] if followup_payload else '',
+                'not_coming': _person_identity_match(not_coming_ids, prev.get('national_code'), prev.get('phone'), prev.get('student_name')),
             }
             item.update(_wl_followup_payload(followups.get(prev.get('student_id'))))
             out.append(item)
@@ -8269,9 +8768,9 @@ class TermWaitingListView(APIView):
             'previous_term': {'id': previous_term.pk, 'title': previous_term.title},
             'current_term': {'id': current_term.pk, 'title': current_term.title},
             'reference': ({'list_id': reference.saved_list_id, 'list_name': reference.saved_list.name,
-                           'count': len(previous_rows), 'basis': 'آرشیو مرجع ریزشی'} if reference else None),
+                           'count': previous_total, 'basis': 'آرشیو مرجع ریزشی'} if reference else None),
             'counts': {
-                'previous_total': len(previous_rows), 'waiting': waiting_n,
+                'previous_total': previous_total, 'waiting': waiting_n,
                 'registered': registered_n, 'pending_payment': pending_n,
             },
             'rows': out,

@@ -330,6 +330,11 @@ class UnregisteredStudent(models.Model):
     class Status(models.TextChoices):
         TRACKING = 'tracking', 'در حال پیگیری'
         REGISTERED = 'registered', 'ثبت‌نام شد'
+    class FollowupCategory(models.TextChoices):
+        UNPAID = 'unpaid', 'فرد هنوز شهریه پرداخت نکرده است'
+        DROPOUT = 'dropout', 'فرد کلاً این ترم سر کلاس نبوده'
+        WAITING = 'waiting', 'بازگشت به لیست منتظر ثبت‌نام'
+        NONE = 'none', 'بدون برچسب'
 
     first_name = models.CharField(max_length=150)
     last_name = models.CharField(max_length=150)
@@ -345,6 +350,10 @@ class UnregisteredStudent(models.Model):
     )
 
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.TRACKING)
+    followup_category = models.CharField(
+        max_length=12, choices=FollowupCategory.choices, default=FollowupCategory.UNPAID,
+        help_text='تفکیک یکپارچهٔ فرد ثبت‌نام‌نشده/شهریه‌نداده از فرد ریزشی و موارد بازگشته به لیست انتظار',
+    )
     not_coming = models.BooleanField(default=False, help_text='علامت‌گذاری شده که فرد کلاً نمی‌آید')
     contacted = models.BooleanField(default=False, help_text='برای این فرد تماس گرفته شده است')
     respondent = models.CharField(max_length=10, blank=True, default='', choices=[('self', 'خود فرد'), ('father', 'پدر'), ('mother', 'مادر')], help_text='فرد پاسخ‌گو در تماس')
@@ -389,6 +398,12 @@ class UnregisteredStudent(models.Model):
     # وقتی فردِ «کلاً نیامده» بعداً در کلاس دیگری پیدا شد: توضیح زردرنگ «از کدام کلاس/استاد/سطح ← به کدام»
     relocation_note = models.TextField(blank=True, default='', help_text='توضیح جابجایی (کلاس قدیمی ← کلاس درست) — زرد')
 
+    # آخرین جابه‌جایی بین «لیست پیگیری (بالا)» و «منتظر ثبت‌نام (پایین)»: up = از پایین به بالا، down = از بالا به پایین
+    move_direction = models.CharField(max_length=4, blank=True, default='', choices=[('', '—'), ('up', 'از منتظر ثبت‌نام به پیگیری'), ('down', 'از پیگیری به منتظر ثبت‌نام')])
+    moved_at = models.DateTimeField(null=True, blank=True, help_text='تاریخ و ساعت آخرین جابه‌جایی بین دو لیست')
+    # برچسبِ ردیف پیش از برگشت به لیست پایین؛ با برگشت به لیست بالا دوباره همان برچسب برمی‌گردد (none = بدون برچسب)
+    category_before_move = models.CharField(max_length=12, blank=True, default='')
+
     submitted_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='submitted_unregistered_students')
     assigned_to = models.ForeignKey(
         User, on_delete=models.SET_NULL, null=True, blank=True, related_name='assigned_unregistered_students',
@@ -428,6 +443,10 @@ class UnregisteredStudent(models.Model):
     @property
     def registered_at_jalali(self):
         return _jalali(self.registered_at)
+
+    @property
+    def moved_at_jalali(self):
+        return _jalali(self.moved_at)
 
     @property
     def followup_count(self):
@@ -474,6 +493,10 @@ class Debtor(models.Model):
     class Status(models.TextChoices):
         PENDING = 'pending', 'در حال پیگیری'
         SETTLED = 'settled', 'تسویه شد'
+    class FollowupCategory(models.TextChoices):
+        UNPAID = 'unpaid', 'فرد هنوز شهریه پرداخت نکرده است'
+        DROPOUT = 'dropout', 'فرد کلاً این ترم سر کلاس نبوده'
+        NONE = 'none', 'بدون برچسب'
 
     first_name = models.CharField(max_length=150)
     last_name = models.CharField(max_length=150)
@@ -486,6 +509,10 @@ class Debtor(models.Model):
 
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING)
     settled_at = models.DateTimeField(null=True, blank=True)
+    followup_category = models.CharField(
+        max_length=12, choices=FollowupCategory.choices, default=FollowupCategory.UNPAID,
+        help_text='دستهٔ یکپارچهٔ وضعیت پیگیری شهریه',
+    )
     not_coming = models.BooleanField(default=False, help_text='علامت‌گذاری شده که فرد کلاً نمی‌آید')
     contacted = models.BooleanField(default=False, help_text='برای این فرد تماس گرفته شده است')
     respondent = models.CharField(max_length=10, blank=True, default='', choices=[('self', 'خود فرد'), ('father', 'پدر'), ('mother', 'مادر')], help_text='فرد پاسخ‌گو در تماس')

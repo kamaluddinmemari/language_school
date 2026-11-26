@@ -53,7 +53,8 @@ class TeacherSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'username', 'password', 'first_name', 'last_name', 'father_name',
             'national_code', 'birth_date', 'birth_date_jalali',
-            'phone', 'phone2', 'teacher_level', 'avatar', 'average_rating', 'role'
+            'phone', 'phone2', 'teacher_level', 'education_level', 'education_field', 'address',
+            'avatar', 'average_rating', 'role'
         ]
         read_only_fields = ['role']
 

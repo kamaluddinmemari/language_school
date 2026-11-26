@@ -208,6 +208,30 @@ class _CrossListIndex:
             for u in rows:
                 self.items.append((_norm_digits(u.national_code), _norm_phone(u.phone), _norm_name(u.first_name, u.last_name), u.tuition_price or 0, '', {}))
 
+    def _build_lookup(self):
+        # ایندکس برای حذف تطبیق O(n×m): برای هر ردیف فقط نامزدهای محتمل بررسی می‌شوند (منطق تطبیق اصلی بدون تغییر می‌ماند).
+        self._by_code, self._by_pn, self._by_name0 = {}, {}, {}
+        for idx, (c, p, n, _amount, _desc, _meta) in enumerate(self.items):
+            if c:
+                self._by_code.setdefault(c, []).append(idx)
+            if p and n:
+                self._by_pn.setdefault((p, n), []).append(idx)
+            if not c and not p and n:
+                self._by_name0.setdefault(n, []).append(idx)
+        self._lookup_ready = True
+
+    def _candidates(self, code, phone, name):
+        if not getattr(self, '_lookup_ready', False):
+            self._build_lookup()
+        found = set()
+        if code:
+            found.update(self._by_code.get(code, ()))
+        if phone and name:
+            found.update(self._by_pn.get((phone, name), ()))
+        if not code and not phone and name:
+            found.update(self._by_name0.get(name, ()))
+        return sorted(found)
+
     def match(self, code, phone, first, last):
         return [amount for amount, _desc, _prev, _id in self.match_items(code, phone, first, last)]
 
@@ -216,7 +240,8 @@ class _CrossListIndex:
         phone = _norm_phone(phone)
         name = _norm_name(first, last)
         found = []
-        for c, p, n, amount, desc, meta in self.items:
+        for _idx in self._candidates(code, phone, name):
+            c, p, n, amount, desc, meta = self.items[_idx]
             # کد ملیِ هر دو طرف موجود باشد ملاک قطعی است. اگر فقط یک طرف کد دارد،
             # شماره همراه و نام کاملِ مشترک امکان match می‌دهد؛ کدهای متفاوت هرگز با هم یکی نمی‌شوند.
             if code and c:
@@ -635,16 +660,16 @@ class UnregisteredStudentSerializer(serializers.ModelSerializer):
         model = UnregisteredStudent
         fields = [
             'id', 'first_name', 'last_name', 'class_level', 'national_code', 'phone', 'tuition_price', 'current_tuition', 'row_description',
-            'status', 'status_display', 'not_coming', 'contacted', 'registered_at', 'registered_at_jalali',
+            'status', 'status_display', 'followup_category', 'not_coming', 'contacted', 'registered_at', 'registered_at_jalali',
             'followup_count', 'last_followup_at_jalali', 'latest_level', 'followups', 'respondent', 'respondent',
             'submitted_by_name', 'term', 'term_title', 'claims_registered', 'claim_reviewed',
             'is_dropout', 'dropout_from_term', 'dropout_from_term_title',
             'is_misplaced', 'misplaced_from_slot', 'misplaced_class_number', 'attendance_transfer', 'relocation_note',
             'also_debtor', 'also_debtor_amount', 'also_debtor_text', 'also_debtor_book', 'previous_debtor_ids', 'assigned_to', 'assigned_to_name', 'gender', 'has_current_class',
             'class_slot', 'class_slot_number', 'class_slot_level', 'class_slot_day', 'class_slot_time', 'class_slot_teacher', 'class_status', 'class_status_text', 'class_true_text',
-            'created_at', 'created_at_jalali', 'updated_at',
+            'created_at', 'created_at_jalali', 'updated_at', 'move_direction', 'moved_at', 'moved_at_jalali',
         ]
-        read_only_fields = ['status', 'registered_at', 'created_at', 'updated_at', 'is_dropout', 'dropout_from_term', 'is_misplaced', 'misplaced_from_slot', 'attendance_transfer', 'relocation_note']
+        read_only_fields = ['status', 'registered_at', 'created_at', 'updated_at', 'is_dropout', 'dropout_from_term', 'is_misplaced', 'misplaced_from_slot', 'attendance_transfer', 'relocation_note', 'move_direction', 'moved_at']
 
     def get_submitted_by_name(self, obj):
         if not obj.submitted_by:
@@ -909,7 +934,7 @@ class DebtorSerializer(serializers.ModelSerializer):
         model = Debtor
         fields = [
             'id', 'first_name', 'last_name', 'national_code', 'phone', 'class_level', 'debt_amount', 'description', 'row_description',
-            'status', 'status_display', 'settled_at', 'settled_at_jalali', 'not_coming', 'contacted', 'respondent', 'respondent',
+            'status', 'status_display', 'followup_category', 'settled_at', 'settled_at_jalali', 'not_coming', 'contacted', 'respondent', 'respondent',
             'followup_count', 'last_followup_at_jalali', 'followups',
             'term', 'term_title', 'claims_settled', 'claim_reviewed', 'created_at', 'created_at_jalali', 'updated_at',
             'student', 'awaiting_registration', 'carried_from_term', 'carried_from_term_title',

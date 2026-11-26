@@ -5,7 +5,7 @@ from .graduation_settings import GraduationLevelSettingView, AccessFormConfigVie
 from .views import (
     ClassSlotListView, ClassSlotDetailView, SwapClassLocationView, TransferClassLocationView, AllocateClassesView,
     ConfirmOverflowView, EnrollmentPulseView, StudentClassSearchView, TransferSurplusView, SpinOffSurplusView, ClassStatsView,
-    BulkCreatePhysicalClassesView, ClassSlotEnrollView, ClassSlotExcelImportView, ClassSlotUnenrollView, ClassSlotRosterView, TermRegisteredPeopleView, TermWaitingListView, TermIntakeAnalyticsView, TermAgeGroupStatsView, TeacherDropoutRankingView,
+    BulkCreatePhysicalClassesView, ClassSlotEnrollView, ClassSlotExcelImportView, ClassSlotUnenrollView, ClassSlotRosterView, TermRegisteredPeopleView, TermRegisteredPersonNotComingView, TermWaitingListView, TermIntakeAnalyticsView, TermAgeGroupStatsView, TeacherDropoutRankingView,
     TuitionSuggestionView, TuitionSettingListView, TuitionSettingDetailView, DiscountedPersonListView, DiscountedPersonDetailView,
     TermOverviewView, AttendanceStatusView, RefundEnrollmentView, TransferEnrollmentOptionsView, TransferEnrollmentView, CreditToWalletView,
     TermSettingView, ConfirmCarryoverEnrollmentView, MarkCarryoverEnrollmentView, GraduatedStudentsView, GraduatedStudentLookupView, GraduateSafirArchiveView,
@@ -95,6 +95,7 @@ urlpatterns = [
     path('class-management/term-enrollment-timeline/', TermEnrollmentTimelineView.as_view(), name='term_enrollment_timeline'),
     path('class-management/term-registration-timing/', TermRegistrationTimingView.as_view(), name='term_registration_timing'),
     path('class-management/term-retention/', TermRetentionFollowUpView.as_view(), name='term_retention_followup'),
+    path('class-management/registered-people/not-coming/', TermRegisteredPersonNotComingView.as_view(), name='term_registered_person_not_coming'),
     path('class-management/level-progression-skips/', LevelProgressionSkipReportView.as_view(), name='level_progression_skips'),
     path('class-management/dropout-extract/parse/', DropoutExtractParseView.as_view(), name='dropout_extract_parse'),
     path('class-management/dropout-extract/compute/', DropoutExtractComputeView.as_view(), name='dropout_extract_compute'),

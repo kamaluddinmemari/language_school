@@ -396,6 +396,7 @@ class DropoutExtractCommitView(APIView):
                                 first_name=first_name, last_name=last_name, class_level=level or 'نامشخص',
                                 national_code=national_code, phone=phone, term=term2,
                                 is_dropout=True, dropout_from_term=row_term1, submitted_by=request.user,
+                                followup_category=UnregisteredStudent.FollowupCategory.DROPOUT,
                             )
                         created += 1
                     except IntegrityError:

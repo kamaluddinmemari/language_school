@@ -77,7 +77,7 @@ class DailyTask(models.Model):
     assigned_to = models.ManyToManyField(User, blank=True, related_name='daily_tasks', help_text='خالی = مشترک برای همه کارکنان')
     audience_mode = models.CharField(max_length=20, choices=AudienceMode.choices, default=AudienceMode.NORMAL)
     is_information = models.BooleanField(default=False, help_text='دستور اطلاع‌رسانی است و تیک انجام ندارد')
-    show_body_with_title = models.BooleanField(default=False, help_text='متن پیام در کنار عنوان دستور اطلاع‌رسانی نمایش داده شود')
+    show_body_with_title = models.BooleanField(default=False, help_text='متن پیام در کنار عنوان تسک نمایش داده شود')
     archived_at = models.DateTimeField(null=True, blank=True)
     is_active = models.BooleanField(default=True)
     created_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name='created_daily_tasks')
@@ -87,6 +87,17 @@ class DailyTask(models.Model):
         ordering = ['start_date', 'created_at', 'id']
     def __str__(self):
         return self.title
+    @property
+    def deadline_at(self):
+        """زمان پایان مهلت (aware) یا None. دستور «هر روز تکرار» ددلاین ندارد؛ اگر فقط تاریخ پایان باشد، پایان همان روز."""
+        if not self.end_date or self.end_date == REPEAT_FOREVER_DATE:
+            return None
+        import datetime as _dt
+        return timezone.make_aware(_dt.datetime.combine(self.end_date, self.end_time or _dt.time(23, 59, 59)))
+    @property
+    def created_at_jalali(self):
+        import jdatetime
+        return jdatetime.datetime.fromgregorian(datetime=timezone.localtime(self.created_at)).strftime('%Y/%m/%d - %H:%M')
 
 
 class DailyTaskCompletion(models.Model):
@@ -95,6 +106,7 @@ class DailyTaskCompletion(models.Model):
     completed_on = models.DateField(default=timezone.localdate)
     note = models.TextField(blank=True, default='')
     completed_at = models.DateTimeField(auto_now_add=True)
+    delay_minutes = models.PositiveIntegerField(default=0, help_text='مدت تأخیر نسبت به ددلاین (دقیقه)؛ ۰ = به‌موقع یا بدون ددلاین')
     class Meta:
         constraints = [models.UniqueConstraint(fields=['task', 'employee', 'completed_on'], name='unique_daily_task_employee_day_completion')]
         ordering = ['-completed_at']

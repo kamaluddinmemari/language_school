@@ -50,6 +50,7 @@ INSTALLED_APPS = [
     'class_management.apps.ClassManagementConfig',
     'grading',
     'payroll',
+    'contracts',
     'reports',
     'teacher_priority',
     'django_jalali',
