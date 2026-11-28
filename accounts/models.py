@@ -62,6 +62,8 @@ class User(AbstractUser):
     education_level = models.CharField(max_length=60, blank=True, default='', help_text='مقطع تحصیلی (برای استاد)')
     education_field = models.CharField(max_length=120, blank=True, default='', help_text='رشتهٔ تحصیلی (برای استاد)')
     address = models.TextField(blank=True, default='', help_text='نشانی محل سکونت (برای استاد)')
+    sheba_number = models.CharField(max_length=26, blank=True, default='', help_text='شماره شبا؛ با یا بدون پیشوند IR')
+    bank_name = models.CharField(max_length=80, blank=True, default='سرمایه', help_text='نام بانک استاد')
     avatar = models.ImageField(upload_to='avatars/', null=True, blank=True)
     wallet_balance = models.PositiveIntegerField(default=0, help_text='موجودی کیف پول دانش‌آموز (تومان) — از طریق «انتقال به کیف پول» یا واریز دستی مدیر شارژ می‌شود')
     needs_editing = models.BooleanField(
@@ -557,6 +559,7 @@ class UserHotkeySetting(models.Model):
     hotkeys = models.JSONField(default=list, blank=True)
     toast_enabled = models.BooleanField(default=True)
     sound_enabled = models.BooleanField(default=True)
+    daily_task_settings = models.JSONField(default=dict, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     def __str__(self):
@@ -574,3 +577,33 @@ class IdentityContent(models.Model):
 
     def __str__(self):
         return 'محتوای شناسنامه'
+
+
+class SettlementRecord(models.Model):
+    """فرم تسویه‌حساب کتبی پایان قرارداد (استاد/کارمند) و بایگانی نسخهٔ امضاشده."""
+
+    class Kind(models.TextChoices):
+        EMPLOYEE = 'employee', 'کارمند (اداری)'
+        TEACHER = 'teacher', 'استاد (مدرس)'
+
+    kind = models.CharField(max_length=10, choices=Kind.choices)
+    number = models.CharField(max_length=40, unique=True)
+    settle_date_jalali = models.CharField(max_length=10)
+    user = models.ForeignKey('accounts.User', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    person_name = models.CharField(max_length=200)
+    father_name = models.CharField(max_length=150, blank=True, default='')
+    national_code = models.CharField(max_length=20, blank=True, default='')
+    contract_id_ref = models.PositiveIntegerField(null=True, blank=True, db_index=True)
+    contract_number = models.CharField(max_length=40, blank=True, default='')
+    data = models.JSONField(blank=True, default=dict)
+    signed_file = models.FileField(upload_to='settlements/%Y/%m/', null=True, blank=True)
+    signed_uploaded_at = models.DateTimeField(null=True, blank=True)
+    created_by = models.ForeignKey('accounts.User', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']
+
+    def __str__(self):
+        return f'{self.number} — {self.person_name}'

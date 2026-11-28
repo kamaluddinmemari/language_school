@@ -1,0 +1,13 @@
+{
+  "destination": "F:\\backup",
+  "mode": "quick",
+  "schedule_mode": "full",
+  "schedule_enabled": true,
+  "frequency": "daily",
+  "time": "17:34",
+  "weekday": 0,
+  "encryption_enabled": false,
+  "encryption_secret_protected": "",
+  "project_root": "C:\\Users\\Counter 1\\Desktop\\language_school",
+  "python_executable": "C:\\Users\\Counter 1\\Desktop\\language_school\\venv\\Scripts\\python.exe"
+}

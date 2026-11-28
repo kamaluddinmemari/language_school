@@ -3,9 +3,17 @@ from .views import (
     StaffContractListCreateView, StaffContractDetailView, StaffContractFileView,
     StaffContractNextNumberView, StaffContractAlertsView, StaffContractDocumentView, ContractTemplateView,
 )
+from .settlements import SettlementListCreateView, SettlementDetailView, SettlementFileView, SettlementDueView
+from .mobile_uploads import MobileStaffContractUploadView, MobileSettlementUploadView
 
 urlpatterns = [
+    path('settlements/', SettlementListCreateView.as_view(), name='settlement_list_create'),
+    path('settlements/upload-by-contract-number/', MobileSettlementUploadView.as_view(), name='settlement_upload_by_contract_number'),
+    path('settlements/due/', SettlementDueView.as_view(), name='settlement_due'),
+    path('settlements/<int:pk>/', SettlementDetailView.as_view(), name='settlement_detail'),
+    path('settlements/<int:pk>/file/', SettlementFileView.as_view(), name='settlement_file'),
     path('staff-contracts/', StaffContractListCreateView.as_view(), name='staff_contract_list_create'),
+    path('staff-contracts/upload-by-number/', MobileStaffContractUploadView.as_view(), name='staff_contract_upload_by_number'),
     path('staff-contracts/next-number/', StaffContractNextNumberView.as_view(), name='staff_contract_next_number'),
     path('staff-contracts/alerts/', StaffContractAlertsView.as_view(), name='staff_contract_alerts'),
     path('staff-contracts/<int:pk>/', StaffContractDetailView.as_view(), name='staff_contract_detail'),

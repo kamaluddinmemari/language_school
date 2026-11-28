@@ -1,0 +1,2 @@
+# Install into the same Python environment that runs Django and the backup worker.
+cryptography>=42,<47
