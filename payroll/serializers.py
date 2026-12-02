@@ -49,6 +49,7 @@ class MonthlyPayrollSerializer(serializers.ModelSerializer):
     jalali_label = serializers.ReadOnlyField()
     acknowledged_at_jalali = serializers.ReadOnlyField()
     auto_worked_hours = serializers.ReadOnlyField()
+    effective_worked_hours = serializers.ReadOnlyField()
     minimum_monthly_hours = serializers.ReadOnlyField()
     automatic_shortfall_hours = serializers.ReadOnlyField()
     automatic_overtime_hours = serializers.ReadOnlyField()
@@ -56,6 +57,12 @@ class MonthlyPayrollSerializer(serializers.ModelSerializer):
     effective_overtime_hours = serializers.ReadOnlyField()
     automatic_absence_days = serializers.ReadOnlyField()
     work_adjustment_explanation = serializers.ReadOnlyField()
+    monthly_work_adjustment_deduction = serializers.ReadOnlyField()
+    annual_shortfall_hours_this_year = serializers.ReadOnlyField()
+    annual_work_adjustment_deduction_this_year = serializers.ReadOnlyField()
+    annual_seniority_after_work_adjustment = serializers.ReadOnlyField()
+    annual_eidi_base_this_year = serializers.ReadOnlyField()
+    annual_eidi_after_work_adjustment = serializers.ReadOnlyField()
     marital_status_display = serializers.ReadOnlyField()
     children_count = serializers.ReadOnlyField()
     seniority_base_annual = serializers.ReadOnlyField()
@@ -65,6 +72,8 @@ class MonthlyPayrollSerializer(serializers.ModelSerializer):
     is_seniority_eligible = serializers.ReadOnlyField()
     component_amounts_this_month = serializers.ReadOnlyField()
     approved_daily_leave_hours_this_month = serializers.ReadOnlyField()
+    excess_daily_leave_days_this_month = serializers.ReadOnlyField()
+    excess_daily_leave_hours_this_month = serializers.ReadOnlyField()
     approved_hourly_leave_hours_this_month = serializers.ReadOnlyField()
     leave_shift_breakdown_this_month = serializers.ReadOnlyField()
     holiday_work_hours = serializers.ReadOnlyField()
@@ -77,14 +86,15 @@ class MonthlyPayrollSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'user', 'user_full_name', 'jalali_year', 'jalali_month', 'jalali_label',
             'marital_status_display', 'children_count',
-            'worked_hours', 'auto_worked_hours', 'minimum_monthly_hours', 'automatic_shortfall_hours', 'automatic_overtime_hours',
-            'effective_undertime_hours', 'effective_overtime_hours', 'automatic_absence_days', 'work_adjustment_explanation',
+            'worked_hours', 'auto_worked_hours', 'effective_worked_hours', 'minimum_monthly_hours', 'automatic_shortfall_hours', 'automatic_overtime_hours',
+            'effective_undertime_hours', 'effective_overtime_hours', 'automatic_absence_days', 'work_adjustment_explanation', 'monthly_work_adjustment_deduction', 'annual_shortfall_hours_this_year', 'annual_work_adjustment_deduction_this_year', 'annual_seniority_after_work_adjustment', 'annual_eidi_base_this_year', 'annual_eidi_after_work_adjustment',
             'insurance_days', 'absence_days', 'absence_hours', 'undertime_hours',
             'overtime_hours', 'bonus_amount', 'extra_payment', 'notes',
             'days_in_month', 'standard_monthly_hours_this_month',
             'hourly_wage', 'daily_wage', 'insurance_base_30days', 'insurance_amount', 'overtime_pay',
             'absence_deduction', 'undertime_deduction', 'total_deductions', 'gross_pay', 'net_pay',
             'net_pay_words', 'approved_leave_days_this_month', 'approved_daily_leave_hours_this_month',
+            'excess_daily_leave_days_this_month', 'excess_daily_leave_hours_this_month',
             'approved_hourly_leave_hours_this_month', 'approved_leave_hours_this_month', 'leave_shift_breakdown_this_month', 'leave_credit_explanation',
             'is_seniority_eligible', 'seniority_base_annual', 'seniority_base_monthly', 'seniority_base_daily', 'seniority_base_hourly',
             'component_amounts_this_month', 'holiday_work_hours', 'holiday_work_explanation', 'holiday_work_pay',
@@ -128,12 +138,13 @@ class LeaveBalanceSerializer(serializers.ModelSerializer):
     used_days = serializers.ReadOnlyField()
     remaining_days = serializers.ReadOnlyField()
     monthly_hourly_breakdown = serializers.ReadOnlyField()
+    monthly_leave_shortfall = serializers.ReadOnlyField()
     user_full_name = serializers.SerializerMethodField()
 
     class Meta:
         model = LeaveBalance
         fields = ['id', 'user', 'user_full_name', 'jalali_year', 'annual_days', 'monthly_hourly_allowance',
-                   'used_days', 'remaining_days', 'monthly_hourly_breakdown']
+                   'used_days', 'remaining_days', 'monthly_hourly_breakdown', 'monthly_leave_shortfall']
         read_only_fields = ['id']
 
     def get_user_full_name(self, obj):

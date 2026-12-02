@@ -11,6 +11,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from .doc_checks import contract_user_id, sync_contract_docs
 from .models import ContractTemplate, StaffContract, StaffContractDocument
 
 KINDS = {k for k, _ in StaffContract.Kind.choices}
@@ -164,6 +165,7 @@ class StaffContractListCreateView(APIView):
             contract.save()
         except IntegrityError:
             return Response({'error': f'شمارهٔ {number} قبلاً ثبت شده است'}, status=status.HTTP_409_CONFLICT)
+        sync_contract_docs(contract)
         return Response(_payload(contract), status=status.HTTP_201_CREATED)
 
 
@@ -193,6 +195,7 @@ class StaffContractDetailView(APIView):
             if StaffContract.objects.filter(kind=contract.kind, number=number).exclude(pk=contract.pk).exists():
                 return Response({'error': f'شمارهٔ {number} قبلاً ثبت شده است'}, status=status.HTTP_409_CONFLICT)
             contract.number = number
+        old_data, old_user = contract.data, contract_user_id(contract)
         error = _apply_fields(contract, request.data)
         if error:
             return Response({'error': error}, status=status.HTTP_400_BAD_REQUEST)
@@ -204,6 +207,9 @@ class StaffContractDetailView(APIView):
                 contract.signed_at = None
             contract.signed = new_signed
         contract.save()
+        if 'data' in request.data:
+            # اگر طرف قرارداد عوض شده، تیک‌های قبلی مال فرد دیگری است
+            sync_contract_docs(contract, old_data if contract_user_id(contract) == old_user else None)
         return Response(_payload(contract))
 
     def delete(self, request, pk):

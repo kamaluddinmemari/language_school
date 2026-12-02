@@ -209,6 +209,7 @@ class WebPushUnsubscribeView(APIView):
 # ---------- «کارهایی که امروز باید انجام بدهم» ----------
 TASK_MANAGER_ROLES = ('admin', 'office', 'evaluator')
 TASK_STAFF_ROLES = ('admin', 'office', 'employee', 'evaluator')
+NOTICE_KEY = 'notice:followup'  # پیام اطلاع‌رسانی ارجاع پیگیری؛ بعد از ۲ روز به بایگانی می‌رود
 
 
 def _apply_repeat(payload, task=None):
@@ -238,6 +239,43 @@ def _task_open_today(task, today):
 
 def _task_manager(user):
     return user.role in TASK_MANAGER_ROLES
+
+
+class FollowupNoticeView(APIView):
+    """پیام اطلاع‌رسانی ارجاع جدید پیگیری به کارمندان؛ فقط پس از تأیید مدیر ساخته می‌شود و ۲ روز می‌ماند."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        if request.user.role not in TASK_MANAGER_ROLES:
+            return Response({'error': 'دسترسی ندارید'}, status=status.HTTP_403_FORBIDDEN)
+        items = request.data.get('items')
+        label = str(request.data.get('label') or 'پیگیری موارد').strip()[:120]
+        if not isinstance(items, list) or not items:
+            return Response({'error': 'کارمندی مشخص نشده است'}, status=status.HTTP_400_BAD_REQUEST)
+        counts = {}
+        for item in items:
+            try:
+                employee_id = int(item.get('employee_id'))
+                count = int(item.get('count') or 0)
+            except (AttributeError, TypeError, ValueError):
+                continue
+            counts[employee_id] = counts.get(employee_id, 0) + max(count, 0)
+        staff = {u.id: u for u in User.objects.filter(id__in=counts, role__in=TASK_STAFF_ROLES, is_active=True)}
+        today = timezone.localdate()
+        created = 0
+        for employee_id, count in counts.items():
+            user = staff.get(employee_id)
+            if not user:
+                continue
+            body = (f'{count} مورد جدید' if count else 'مورد جدید') + f' در بخش «{label}» به شما ارجاع شد. از بخش «پیگیری موارد توسط کارمندان» پیگیری کنید.'
+            task = DailyTask.objects.create(
+                title=f'ارجاع جدید: {label}'[:180], body=body, link_label='اینجا', link_url='/employee-followups',
+                start_date=today, end_date=today + timedelta(days=2), show_body_with_title=True,
+                is_information=True, is_active=True, created_by=request.user, source_key=NOTICE_KEY,
+            )
+            task.assigned_to.set([user])
+            created += 1
+        return Response({'created': created}, status=status.HTTP_201_CREATED)
 
 
 class DailyTaskListCreateView(APIView):
@@ -322,9 +360,13 @@ class DailyTaskArchiveView(APIView):
 
     def get(self, request):
         cutoff = timezone.now() - timedelta(days=5)
-        qs = DailyTask.objects.filter(is_active=True, is_information=False).annotate(
+        today = timezone.localdate()
+        expired_notice = models.Q(source_key=NOTICE_KEY, end_date__lt=today)
+        qs = DailyTask.objects.filter(is_active=True).annotate(
             last_completion=models.Max('completions__completed_at')
-        ).filter(models.Q(archived_at__isnull=False) | models.Q(last_completion__lte=cutoff)).order_by('-archived_at', '-last_completion').prefetch_related('assigned_to', 'completions', 'replies')
+        ).filter(
+            models.Q(is_information=False) & (models.Q(archived_at__isnull=False) | models.Q(last_completion__lte=cutoff)) | expired_notice
+        ).order_by('-archived_at', '-last_completion', '-created_at').prefetch_related('assigned_to', 'completions', 'replies')
         if request.user.role not in TASK_MANAGER_ROLES:
             qs = qs.filter(models.Q(audience_mode='normal') | models.Q(assigned_to__isnull=True) | models.Q(assigned_to=request.user)).distinct()
         return Response(DailyTaskSerializer(qs, many=True, context={'request': request, 'archive_mode': True}).data)
@@ -364,9 +406,12 @@ class DailyTaskArchiveView(APIView):
             # حذف مستقیم یک دستور از فهرست اصلی (حتی انجام‌نشده یا اطلاع‌رسانی) — با POST تا به محدودیت متد DELETE نخورد
             archived_ids = list(DailyTask.objects.filter(pk__in=raw_ids).values_list('pk', flat=True))
         else:
-            archived_ids = list(DailyTask.objects.filter(pk__in=raw_ids, is_active=True, is_information=False).annotate(
+            archived_ids = list(DailyTask.objects.filter(pk__in=raw_ids, is_active=True).annotate(
                 last_completion=models.Max('completions__completed_at')
-            ).filter(models.Q(archived_at__isnull=False) | models.Q(last_completion__lte=cutoff)).values_list('pk', flat=True))
+            ).filter(
+                models.Q(is_information=False) & (models.Q(archived_at__isnull=False) | models.Q(last_completion__lte=cutoff))
+                | models.Q(source_key=NOTICE_KEY, end_date__lt=timezone.localdate())
+            ).values_list('pk', flat=True))
         if not archived_ids:
             return Response({'deleted': 0})
         for reply in DailyTaskReply.objects.filter(task_id__in=archived_ids).exclude(attachment=''):

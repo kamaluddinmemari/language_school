@@ -2204,7 +2204,11 @@ class ClassSlotEnrollView(APIView):
             for item in prior_enrollments:
                 if item.pk != carryover_to_confirm.pk:
                     item.delete()
-        if prior_enrollments and not carryover_to_confirm:
+        # ثبت‌نامی که قبلاً از اپ با پرداختِ در انتظار ایجاد شده، با ثبت پرداخت
+        # از سمت مدیر قابل تکمیل است؛ روش پرداخت نباید فقط نقدی باشد.
+        pending_payment = next((item for item in prior_enrollments
+                                if item.class_slot_id == slot.id and not item.payment_verified), None)
+        if prior_enrollments and not carryover_to_confirm and not pending_payment:
             class_labels = '؛ '.join(_enrollment_class_label(item.class_slot) for item in prior_enrollments)
             return Response({
                 'error': f'خطای ثبت‌نام تکراری: این کد ملی قبلاً در همین ترم در {class_labels} ثبت‌نام شده است — برای جابه‌جایی از «انتقال کلاس» استفاده کنید'
@@ -2248,7 +2252,18 @@ class ClassSlotEnrollView(APIView):
                     'error': f'موجودی کیف پول این دانش‌آموز ({student.wallet_balance:,} تومان) برای این مبلغ کافی نیست'
                 }, status=status.HTTP_400_BAD_REQUEST)
 
-        if carryover_to_confirm:
+        if pending_payment:
+            enrollment = pending_payment
+            enrollment.payment_method = data['payment_method']
+            enrollment.tuition_amount = tuition_amount
+            enrollment.discount_percent = discount_percent
+            enrollment.pos_reference_code = data.get('pos_reference_code', '') if data['payment_method'] == ClassSlotEnrollment.PaymentMethod.POS else ''
+            enrollment.payment_verified = True
+            enrollment.self_enrolled = False
+            enrollment.receipt_image = None
+            enrollment.save(update_fields=['payment_method', 'tuition_amount', 'discount_percent',
+                                           'pos_reference_code', 'payment_verified', 'self_enrolled', 'receipt_image'])
+        elif carryover_to_confirm:
             enrollment = carryover_to_confirm
             enrollment.class_slot = slot
             enrollment.payment_method = data['payment_method']
@@ -4866,7 +4881,18 @@ class SelfEnrollView(APIView):
         discount_percent = existing_discount.discount_percent if existing_discount else 0
         tuition_amount = round(base_tuition * (100 - discount_percent) / 100)
 
-        if carryover_to_confirm:
+        if pending_payment:
+            enrollment = pending_payment
+            enrollment.payment_method = data['payment_method']
+            enrollment.tuition_amount = tuition_amount
+            enrollment.discount_percent = discount_percent
+            enrollment.pos_reference_code = data.get('pos_reference_code', '') if data['payment_method'] == ClassSlotEnrollment.PaymentMethod.POS else ''
+            enrollment.payment_verified = True
+            enrollment.self_enrolled = False
+            enrollment.receipt_image = None
+            enrollment.save(update_fields=['payment_method', 'tuition_amount', 'discount_percent',
+                                           'pos_reference_code', 'payment_verified', 'self_enrolled', 'receipt_image'])
+        elif carryover_to_confirm:
             enrollment = carryover_to_confirm
             enrollment.class_slot = slot
             enrollment.payment_method = payment_method

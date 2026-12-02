@@ -744,3 +744,18 @@ class FollowupAlertEvent(models.Model):
 
     class Meta:
         ordering = ['id']
+
+
+
+class EmployeeFollowupRound(models.Model):
+    """ثبت «تمام شدن» یک عنوان پیگیری کارمندان در یک ترم؛ با «شروع پیگیری جدید» بسته می‌شود."""
+    term = models.ForeignKey('class_management.Term', on_delete=models.CASCADE, related_name='employee_followup_rounds')
+    followup_type = models.CharField(max_length=30, choices=EmployeeFollowupDeadlineRule.FollowupType.choices)
+    employee = models.ForeignKey(User, null=True, blank=True, on_delete=models.CASCADE, related_name='+', help_text='خالی = تمام شدن کلِ آن عنوان؛ پر = تمام شدن پیگیری همین کارمند')
+    completed_at = models.DateTimeField(default=timezone.now)
+    completed_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name='+', help_text='کاربری که تمام شدن این دور را ثبت کرده است')
+    closed_at = models.DateTimeField(null=True, blank=True)
+    closed_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+
+    class Meta:
+        ordering = ['-completed_at']

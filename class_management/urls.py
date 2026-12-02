@@ -28,8 +28,8 @@ from .views import (
     TermRetentionFollowUpView, LevelProgressionSkipReportView,
 )
 from .survey import (
-    SurveyAssignView, SurveyDeadlineAlertsView, SurveyDeadlineView, SurveyDeadlinesView,
-    SurveyListView, SurveyResponseView, TeacherSurveyResultsView, SurveyReportExcelView, SurveyReportView, SurveyQuestionView,
+    SurveyAssignView, SurveyRepairView, SurveyDeadlineAlertsView, SurveyDeadlineView, SurveyDeadlinesView,
+    SurveyListView, SurveyResponseView, TeacherSurveyResultsView, SurveyReportExcelView, SurveyReportView, SurveyTeacherExcelView, SurveyQuestionView,
 )
 
 urlpatterns = [
@@ -115,9 +115,11 @@ urlpatterns = [
     path('class-management/surveys/deadlines/', SurveyDeadlinesView.as_view(), name='class_survey_deadlines'),
     path('class-management/surveys/deadline-alerts/', SurveyDeadlineAlertsView.as_view(), name='class_survey_deadline_alerts'),
     path('class-management/surveys/<int:survey_id>/responses/', SurveyResponseView.as_view(), name='class_survey_response'),
+    path('class-management/surveys/<int:survey_id>/repair/', SurveyRepairView.as_view(), name='class_survey_repair'),
     path('class-management/surveys/<int:survey_id>/assign/', SurveyAssignView.as_view(), name='class_survey_assign'),
     path('class-management/surveys/<int:survey_id>/deadline/', SurveyDeadlineView.as_view(), name='class_survey_deadline'),
     path('class-management/surveys/<int:survey_id>/report.xlsx/', SurveyReportExcelView.as_view(), name='class_survey_report_excel'),
+    path('class-management/surveys/<int:survey_id>/teacher-report/', SurveyTeacherExcelView.as_view(), name='class_survey_teacher_excel'),
     path('class-management/surveys/<int:survey_id>/report/', SurveyReportView.as_view(), name='class_survey_report'),
     path('class-management/surveys/questions/', SurveyQuestionView.as_view(), name='class_survey_questions'),
     path('class-management/surveys/questions/<int:pk>/', SurveyQuestionView.as_view(), name='class_survey_question_detail'),

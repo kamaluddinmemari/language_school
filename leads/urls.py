@@ -7,7 +7,7 @@ from .views import (
     DropoutStudentListView, DropoutStudentFollowupView,
     DebtorListView, DebtorDetailView, DebtorFollowupView, DebtorSettleView, DebtorRegisterView, DebtorRegisterOptionsView, DebtorStatsView,
     DiscountedPersonListView, DiscountedPersonDetailView, FollowupStaffListView, AutoAssignWaitingListView, EmployeeFollowupDeadlineView,
-    EmployeeFollowupTermListView, EmployeeFollowupProgressView,
+    EmployeeFollowupTermListView, EmployeeFollowupProgressView, EmployeeFollowupRoundView,
     UnregisteredMoveOptionsView, UnregisteredMoveView,
     StudentStatusRegisterOptionsView, StudentStatusRegisterView,
 )
@@ -47,6 +47,7 @@ urlpatterns = [
     path('leads/followup-staff/', FollowupStaffListView.as_view(), name='followup_staff_list'),
     path('leads/auto-assign-waiting-list/', AutoAssignWaitingListView.as_view(), name='auto_assign_waiting_list'),
     path('leads/employee-followup-deadline/', EmployeeFollowupDeadlineView.as_view(), name='employee_followup_deadline'),
+    path('leads/employee-followup-round/', EmployeeFollowupRoundView.as_view(), name='employee_followup_round'),
     path('leads/employee-followup-progress/', EmployeeFollowupProgressView.as_view(), name='employee_followup_progress'),
     path('leads/employee-followup-terms/', EmployeeFollowupTermListView.as_view(), name='employee_followup_terms'),
     path('leads/discounts/', DiscountedPersonListView.as_view(), name='discounted_person_list'),

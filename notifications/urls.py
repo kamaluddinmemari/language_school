@@ -1,5 +1,6 @@
 from django.urls import path
 from .views import (
+    FollowupNoticeView,
     NotificationListView,
     SendNotificationView,
     MarkAsReadView,
@@ -24,6 +25,7 @@ urlpatterns = [
     path('web-push/public-key/', WebPushPublicKeyView.as_view(), name='web_push_public_key'),
     path('web-push/subscribe/', WebPushSubscribeView.as_view(), name='web_push_subscribe'),
     path('web-push/unsubscribe/', WebPushUnsubscribeView.as_view(), name='web_push_unsubscribe'),
+    path('daily-tasks/followup-notice/', FollowupNoticeView.as_view(), name='daily_task_followup_notice'),
     path('daily-tasks/staff/', DailyTaskStaffView.as_view(), name='daily_task_staff'),
     path('daily-tasks/archive/', DailyTaskArchiveView.as_view(), name='daily_task_archive'),
     path('daily-tasks/', DailyTaskListCreateView.as_view(), name='daily_task_list_create'),

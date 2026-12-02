@@ -1203,9 +1203,10 @@ class ClassSurveyQuestion(models.Model):
     text = models.CharField(max_length=500)
     sort_order = models.PositiveSmallIntegerField(default=0)
     active = models.BooleanField(default=True)
+    is_feedback = models.BooleanField(default=False)
 
     class Meta:
-        ordering = ['age_group', 'sort_order', 'id']
+        ordering = ['age_group', 'is_feedback', 'sort_order', 'id']
 
 
 class ClassSurveyResponse(models.Model):
@@ -1223,6 +1224,7 @@ class ClassSurveyResponse(models.Model):
         default='',
     )
     contacted_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
     due_at = models.DateTimeField(null=True, blank=True)
     updated_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     updated_at = models.DateTimeField(auto_now=True)

@@ -80,6 +80,8 @@ class DailyTask(models.Model):
     show_body_with_title = models.BooleanField(default=False, help_text='متن پیام در کنار عنوان تسک نمایش داده شود')
     archived_at = models.DateTimeField(null=True, blank=True)
     is_active = models.BooleanField(default=True)
+    source_key = models.CharField(max_length=80, blank=True, default='', db_index=True, help_text='کلید دستورهای خودکارِ پیگیری کارمندان؛ برای دستور دستی خالی است')
+    is_starred = models.BooleanField(default=False, help_text='ستارهٔ همیشگیِ دستور خودکار برای همه')
     created_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name='created_daily_tasks')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

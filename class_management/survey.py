@@ -86,14 +86,16 @@ def _ensure_questions():
         ])
 
 
-def _questions(age_group=None):
+def _questions(age_group=None, include_inactive=False):
     _ensure_questions()
-    qs = ClassSurveyQuestion.objects.filter(active=True)
+    qs = ClassSurveyQuestion.objects.all() if include_inactive else ClassSurveyQuestion.objects.filter(active=True)
     if age_group:
         qs = qs.filter(Q(age_group='all') | Q(age_group=age_group))
+    questions = sorted(qs, key=lambda question: (question.age_group, bool(question.is_feedback), question.sort_order, question.id))
     return [
-        {'id': question.id, 'age_group': question.age_group, 'text': question.text, 'sort_order': question.sort_order}
-        for question in qs
+        {'id': question.id, 'age_group': question.age_group, 'text': question.text, 'sort_order': question.sort_order,
+         'active': question.active, 'is_feedback': question.is_feedback}
+        for question in questions
     ]
 
 
@@ -159,13 +161,18 @@ def _row(enrollment, row_number=None):
     return result
 
 
+def _confirmed_enrollments(**filters):
+    """فقط ثبت‌نام قطعی: پرداخت تأییدشده و غیر از انتقالیِ تأییدنشده به این ترم."""
+    return ClassSlotEnrollment.objects.filter(
+        student__role='student', payment_verified=True, **filters,
+    ).exclude(is_carryover=True, carryover_confirmed=False)
+
+
 def _selection_options(term_id):
     """استادان و کلاس‌های ترم جاری برای انتخاب هدفمند نمونه‌گیری."""
     slots = ClassSlot.objects.filter(term_id=term_id).order_by('teacher_name', 'number', 'day_type', 'time_slot')
     counts = defaultdict(int)
-    for slot_id in ClassSlotEnrollment.objects.filter(
-        class_slot__term_id=term_id, student__role='student'
-    ).values_list('class_slot_id', flat=True):
+    for slot_id in _confirmed_enrollments(class_slot__term_id=term_id).values_list('class_slot_id', flat=True):
         counts[slot_id] += 1
     teachers = sorted({(slot.teacher_name or '').strip() or 'بدون استاد' for slot in slots}, key=str.casefold)
     classes = [{
@@ -299,6 +306,21 @@ def _deadline_payload(survey):
     }
 
 
+def _followup_due_at(survey):
+    """ددلاین «پیگیری نظرسنجی کلاس‌ها»ی همان ترم؛ وقتی خود لیست مهلت مستقل ندارد ملاک است."""
+    if survey.deadline_enabled and survey.deadline_mode != 'none':
+        return None
+    if not hasattr(survey, '_followup_due'):
+        from leads.models import EmployeeFollowupDeadlineRule
+        rule = EmployeeFollowupDeadlineRule.objects.filter(term_id=survey.term_id, followup_type='class-survey').first()
+        survey._followup_due = rule.resolved_deadline_at() if rule else None
+    return survey._followup_due
+
+
+def _shown_due_at(response):
+    return _effective_due_at(response) or _followup_due_at(response.survey_list)
+
+
 def _stored_row_and_number(response):
     key = f'{response.student_id}:{response.class_slot_id}'
     for index, item in enumerate(response.survey_list.rows or [], start=1):
@@ -312,7 +334,7 @@ def _response_payload(response, assigned_to=None, now=None, include_session_date
     if assigned_to is not None and (not assignee or assignee.id != assigned_to):
         return None
     item, row_number = _stored_row_and_number(response)
-    due_at = _effective_due_at(response)
+    due_at = _shown_due_at(response)
     now = now or timezone.now()
     payload = {
         **item,
@@ -328,6 +350,8 @@ def _response_payload(response, assigned_to=None, now=None, include_session_date
         'call_status': response.call_status or '',
         'contacted_at': _iso(response.contacted_at),
         'contacted_at_jalali': _jalali_datetime(response.contacted_at),
+        'completed_at': _iso(response.completed_at),
+        'completed_at_jalali': _jalali_datetime(response.completed_at),
         'due_at': _iso(due_at),
         'due_at_jalali': _jalali_datetime(due_at),
         'overdue': bool(due_at and not response.completed and due_at < now),
@@ -368,13 +392,20 @@ def _responses_for_survey(survey, assigned_to=None):
     queryset = survey.responses.select_related('student', 'class_slot__term', 'assigned_to', 'survey_list__term')
     if assigned_to is not None:
         queryset = queryset.filter(assigned_to_id=assigned_to)
-    return list(queryset)
+    responses = list(queryset)
+    for response in responses:
+        response.survey_list = survey  # یک نمونهٔ مشترک تا ددلاین ترم فقط یک‌بار خوانده شود
+    return responses
 
 
 def _summary(survey, responses=None, now=None):
     now = now or timezone.now()
     responses = _responses_for_survey(survey) if responses is None else list(responses)
-    overdue_count = sum(1 for response in responses if (due := _effective_due_at(response)) and not response.completed and due < now)
+    followup_due = _followup_due_at(survey)
+    overdue_count = sum(
+        1 for response in responses
+        if (due := _effective_due_at(response) or followup_due) and not response.completed and due < now
+    )
     return {
         'id': survey.id,
         'name': survey.name,
@@ -389,6 +420,7 @@ def _summary(survey, responses=None, now=None):
         'overdue_count': overdue_count,
         'created_at': _iso(survey.created_at),
         **_deadline_payload(survey),
+        'followup_deadline_at_jalali': _jalali_datetime(followup_due),
         # گزینه‌ها عمداً از همه کلاس‌های خود survey ساخته می‌شوند، نه rows فیلترشدهٔ کارمند.
         'session_options': _session_options(survey),
     }
@@ -450,6 +482,22 @@ def _save_due_dates(survey):
     return responses
 
 
+def _no_answer_rows(term_id=None, assigned_to=None):
+    """همهٔ افرادی که آخرین تماسشان بی‌پاسخ بوده و نظرسنجی‌شان هنوز انجام نشده (برای تماس مجدد)."""
+    queryset = ClassSurveyResponse.objects.filter(call_status='no_answer', completed=False).select_related(
+        'student', 'class_slot__term', 'assigned_to', 'survey_list__term'
+    )
+    if term_id and str(term_id).isdigit():
+        queryset = queryset.filter(survey_list__term_id=int(term_id))
+    if assigned_to is not None:
+        queryset = queryset.filter(assigned_to_id=assigned_to)
+    now = timezone.now()
+    return [
+        {**_response_payload(item, now=now), 'survey_id': item.survey_list_id, 'survey_name': item.survey_list.name}
+        for item in queryset.order_by('contacted_at', 'id')  # قدیمی‌ترین تماس اول
+    ]
+
+
 class SurveyListView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -460,6 +508,8 @@ class SurveyListView(APIView):
         assigned_to, error = _assigned_filter_value(request)
         if error:
             return Response({'error': error}, status=400)
+        if request.query_params.get('no_answer') == '1':
+            return Response({'rows': _no_answer_rows(request.query_params.get('term_id'), assigned_to)})
         if list_id:
             try:
                 survey = ClassSurveyList.objects.select_related('term').get(pk=int(list_id))
@@ -474,13 +524,13 @@ class SurveyListView(APIView):
             return Response({
                 **_summary(survey, responses, now),
                 'rows': rows,
-                'questions': _questions(),
+                'questions': _questions(include_inactive=request.query_params.get('include_inactive') in ('1', 'true', 'yes')),
                 'staff': _staff_payload(),
             })
         payload, error = _list_payload(request)
         if error:
             return Response({'error': error}, status=400)
-        payload['questions'] = _questions()
+        payload['questions'] = _questions(include_inactive=request.query_params.get('include_inactive') in ('1', 'true', 'yes'))
         term_id = request.query_params.get('term_id')
         if term_id:
             payload['selection_options'] = _selection_options(term_id)
@@ -512,7 +562,7 @@ class SurveyListView(APIView):
         if use_teacher_class_sampling and not 1 <= teacher_class_percentage <= 100:
             return Response({'error': 'teacher_class_percentage باید بین ۱ تا ۱۰۰ باشد'}, status=400)
         enrollments = list(
-            ClassSlotEnrollment.objects.filter(class_slot__term=term, student__role='student')
+            _confirmed_enrollments(class_slot__term=term)
             .select_related('student', 'class_slot')
         )
         use_selected_classes = _as_bool(request.data.get('use_selected_classes'), default=False)
@@ -605,6 +655,22 @@ class SurveyResponseView(APIView):
             return Response({'error': 'فرد در این لیست پیدا نشد'}, status=404)
 
         try:
+            reset = _as_bool(request.data.get('reset'), default=False)
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=400)
+        if reset:
+            # برداشتن دستی تیک «انجام‌شده»: پاسخ‌ها و نتیجهٔ تماس پاک می‌شوند، ارجاع می‌ماند.
+            response.answers = {}
+            response.respondent_name = ''
+            response.call_status = ''
+            response.contacted_at = None
+            response.completed = False
+            response.completed_at = None
+            response.updated_by = request.user
+            response.save()
+            return Response({'ok': True, **_response_payload(response, now=timezone.now(), include_session_dates=True)})
+
+        try:
             record_call = _as_bool(request.data.get('record_call'), default=False)
         except ValueError as exc:
             return Response({'error': str(exc)}, status=400)
@@ -620,6 +686,15 @@ class SurveyResponseView(APIView):
                 return Response({'error': 'answers باید یک شیء باشد'}, status=400)
             response.answers = request.data['answers']
             dirty = True
+        elif no_answer_call and isinstance(request.data.get('answers'), dict):
+            # فقط موارد پرشده ادغام می‌شوند؛ هیچ پاسخ قبلی پاک نمی‌شود.
+            filled = {
+                key: value for key, value in request.data['answers'].items()
+                if isinstance(value, dict) and (value.get('answer') or str(value.get('note') or '').strip())
+            }
+            if filled:
+                response.answers = {**(response.answers or {}), **filled}
+                dirty = True
         if 'respondent_name' in request.data:
             respondent_name = str(request.data.get('respondent_name') or '').strip()
             if len(respondent_name) > 200:
@@ -646,15 +721,93 @@ class SurveyResponseView(APIView):
             response.contacted_at = timezone.now()  # زمان کلاینت هرگز پذیرفته نمی‌شود.
             response.completed = False if call_status == 'no_answer' else _response_answers_complete(response)
             dirty = True
-        elif 'answers' in request.data and response.call_status == 'answered':
-            # autosave answers می‌تواند completion را اصلاح کند، ولی timestamp تماس را هرگز تغییر نمی‌دهد.
-            response.completed = _response_answers_complete(response)
+        elif 'answers' in request.data:
+            # با تکمیل همهٔ سؤالات، نظرسنجی انجام‌شده است؛ timestamp تماس تغییر نمی‌کند.
+            response.completed = bool(response.answers) and _response_answers_complete(response)
+            if response.completed and response.call_status == 'no_answer':
+                response.call_status = ''  # بعداً جواب گرفته شده؛ دیگر «پاسخگو نبود» نیست
             dirty = True
 
         if dirty:
+            if not response.completed:
+                response.completed_at = None
+            elif not response.completed_at:
+                response.completed_at = timezone.now()
             response.updated_by = request.user
             response.save()
         return Response({'ok': True, **_response_payload(response, now=timezone.now(), include_session_dates=True)})
+
+
+class SurveyRepairView(APIView):
+    """اصلاح لیست‌های ساخته‌شده: ردیف‌های بدون ثبت‌نام قطعی حذف و با فرد دارای ثبت‌نام قطعیِ همان کلاس جایگزین می‌شوند."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, survey_id):
+        if not can_edit_menu(request.user, 'class-management'):
+            return Response({'error': 'دسترسی ویرایش ندارید'}, status=403)
+        try:
+            survey = ClassSurveyList.objects.get(pk=survey_id)
+        except ClassSurveyList.DoesNotExist:
+            return Response({'error': 'لیست پیدا نشد'}, status=404)
+        rng = random.SystemRandom()
+        replaced, removed, kept_answered = 0, 0, 0
+        details = []
+        with transaction.atomic():
+            responses = list(ClassSurveyResponse.objects.select_for_update().filter(survey_list=survey))
+            confirmed_pairs = set(_confirmed_enrollments(
+                class_slot_id__in={r.class_slot_id for r in responses},
+            ).values_list('student_id', 'class_slot_id'))
+            used = {(r.student_id, r.class_slot_id) for r in responses}
+            bad = [r for r in responses if (r.student_id, r.class_slot_id) not in confirmed_pairs]
+            rows = list(survey.rows or [])
+            for response in bad:
+                if response.completed or response.answers:
+                    kept_answered += 1  # پاسخ ثبت‌شده را بی‌صدا پاک نمی‌کنیم؛ دستی بررسی شود
+                    kept_row = next((item for item in rows if item.get('key') == f'{response.student_id}:{response.class_slot_id}'), {})
+                    details.append({'action': 'kept', 'old': f"{kept_row.get('first_name', '')} {kept_row.get('last_name', '')}".strip(), 'old_phone': kept_row.get('phone', ''), 'level': kept_row.get('level', ''), 'teacher': kept_row.get('teacher', ''), 'class_number': kept_row.get('class_number'), 'new': '', 'new_phone': ''})
+                    continue
+                old_key = f'{response.student_id}:{response.class_slot_id}'
+                candidates = [
+                    e for e in _confirmed_enrollments(class_slot_id=response.class_slot_id).select_related('student', 'class_slot')
+                    if (e.student_id, e.class_slot_id) not in used
+                ]
+                index = next((i for i, item in enumerate(rows) if item.get('key') == old_key), None)
+                old_row = rows[index] if index is not None else {}
+                if not old_row:
+                    old_user = response.student
+                    old_row = {'first_name': old_user.first_name, 'last_name': old_user.last_name, 'phone': old_user.phone or ''}
+                detail = {
+                    'old': f"{old_row.get('first_name', '')} {old_row.get('last_name', '')}".strip(), 'old_phone': old_row.get('phone', ''),
+                    'level': old_row.get('level', ''), 'teacher': old_row.get('teacher', ''), 'class_number': old_row.get('class_number'),
+                }
+                if candidates:
+                    pick = rng.choice(candidates)
+                    used.add((pick.student_id, pick.class_slot_id))
+                    old_number = rows[index].get('row_number') if index is not None else None
+                    new_row = _row(pick, old_number)
+                    if index is not None:
+                        rows[index] = new_row
+                    else:
+                        rows.append(_row(pick, len(rows) + 1))
+                    response.student_id = pick.student_id
+                    response.call_status = ''
+                    response.contacted_at = None
+                    response.respondent_name = ''
+                    response.save(update_fields=['student', 'call_status', 'contacted_at', 'respondent_name', 'updated_at'])
+                    replaced += 1
+                    details.append({**detail, 'action': 'replaced', 'level': new_row.get('level', '') or detail['level'], 'teacher': new_row.get('teacher', '') or detail['teacher'],
+                                    'class_number': new_row.get('class_number', detail['class_number']),
+                                    'new': f"{new_row.get('first_name', '')} {new_row.get('last_name', '')}".strip(), 'new_phone': new_row.get('phone', '')})
+                else:
+                    if index is not None:
+                        rows.pop(index)
+                    response.delete()
+                    removed += 1
+                    details.append({**detail, 'action': 'removed', 'new': '', 'new_phone': ''})
+            survey.rows = rows
+            survey.save(update_fields=['rows'])
+            _save_due_dates(survey)
+        return Response({'ok': True, 'replaced': replaced, 'removed': removed, 'kept_answered': kept_answered, 'details': details})
 
 
 class SurveyAssignView(APIView):
@@ -909,21 +1062,35 @@ def _survey_report_filter_options(survey):
     }
 
 
-def _build_survey_report(response_items):
+def _build_survey_report(response_items, term_id=None):
     groups = defaultdict(lambda: {'sum': 0, 'count': 0, 'yes_count': 0, 'no_count': 0, 'teacher': '', 'level': ''})
     teacher_groups = defaultdict(lambda: {
         'teacher': '', 'response_count': 0, 'yes_count': 0, 'no_count': 0, 'count': 0,
         'age_groups': defaultdict(lambda: {'response_count': 0, 'yes_count': 0, 'no_count': 0, 'count': 0}),
+        'no_respondents': {},
     })
     question_groups = defaultdict(lambda: {
         'yes_count': 0, 'no_count': 0, 'count': 0, 'teacher': '', 'level': '',
-        'age_group': '', 'question': '', 'question_id': None,
+        'age_group': '', 'question': '', 'question_id': None, 'no_respondents': {},
     })
     class_age_groups = defaultdict(lambda: {
         'teacher': '', 'level': '', 'age_group': '', 'response_count': 0,
-        'yes_count': 0, 'no_count': 0, 'count': 0,
+        'yes_count': 0, 'no_count': 0, 'count': 0, 'no_respondents': {},
     })
+    feedback_comments = {}
     question_map = {str(question.id): question for question in ClassSurveyQuestion.objects.all()}
+    term_class_counts = defaultdict(int)
+    if term_id:
+        for teacher_value, _slot_id in ClassSlot.objects.filter(term_id=term_id).values_list('teacher_name', 'id'):
+            term_class_counts[(teacher_value or '').strip() or 'بدون استاد'] += 1
+    surveyed_class_slots = defaultdict(set)
+
+    def record_negative(bucket, person_key, person, question_text):
+        existing = bucket.get(person_key)
+        if existing:
+            existing['no_questions'] = sorted(set(existing.get('no_questions', []) + [question_text]))
+        else:
+            bucket[person_key] = {**person, 'no_questions': [question_text]}
 
     for item in response_items:
         slot = item.class_slot
@@ -935,6 +1102,15 @@ def _build_survey_report(response_items):
         teacher = teacher_groups[teacher_name]
         teacher['teacher'] = teacher_name
         teacher['response_count'] += 1
+        surveyed_class_slots[teacher_name].add(slot.id)
+        respondent_key = f'{item.student_id}:{slot.id}'
+        respondent = {
+            'key': respondent_key,
+            'name': f'{item.student.first_name} {item.student.last_name}'.strip(),
+            'phone': item.student.phone or '', 'level': level_name,
+            'teacher': teacher_name, 'class_number': slot.number,
+            'day': slot.get_day_type_display(), 'time_slot': slot.time_slot or '',
+        }
         if age_group in ('kids', 'teen', 'adult'):
             teacher['age_groups'][age_group]['response_count'] += 1
             class_age_key = (teacher_name, level_name, age_group)
@@ -945,11 +1121,30 @@ def _build_survey_report(response_items):
 
         for raw_question_id, raw_value in (item.answers or {}).items():
             answer = raw_value.get('answer') if isinstance(raw_value, dict) else raw_value
-            if answer not in ('yes', 'no'):
-                continue
+            note_value = raw_value.get('note', '') if isinstance(raw_value, dict) else ''
+            note = note_value.strip() if isinstance(note_value, str) else ''
             question_id = str(raw_question_id)
             question = question_map.get(question_id)
-            question_text = question.text if question else f'سؤال {question_id}'
+            question_text = (question.text if question else '') or (raw_value.get('question_text', '').strip() if isinstance(raw_value, dict) else '') or f'سؤال {question_id}'
+            # همه فیلدهای توضیح آزاد در گزارش نظرها می‌آیند، نه فقط فیلد ویژه انتقاد/پیشنهاد.
+            free_text = answer.strip() if isinstance(answer, str) and answer.strip() not in ('yes', 'no') else ''
+            opinions = [note] if note else []
+            if free_text and free_text != note:
+                opinions.append(free_text)
+            if opinions:
+                feedback_row = feedback_comments.setdefault(item.pk, {
+                    'key': str(item.pk), 'teacher': teacher_name,
+                    'student_name': f'{item.student.first_name} {item.student.last_name}'.strip(),
+                    'level': level_name, 'day': slot.get_day_type_display(),
+                    'time_slot': slot.time_slot or '', 'class_number': str(slot.number or ''),
+                    'age_group': age_group, 'comments': [],
+                })
+                feedback_row['comments'].extend(f'{question_text}: {opinion}' for opinion in opinions)
+            if question and question.is_feedback:
+                continue
+            if answer not in ('yes', 'no'):
+                continue
+            question_text = (question.text if question else '') or (raw_value.get('question_text', '').strip() if isinstance(raw_value, dict) else '') or f'سؤال {question_id}'
             question_key = (teacher_name, level_name, age_group, question_id)
             question_row = question_groups[question_key]
             question_row.update({
@@ -959,6 +1154,11 @@ def _build_survey_report(response_items):
             count_field = 'yes_count' if answer == 'yes' else 'no_count'
             question_row[count_field] += 1
             question_row['count'] += 1
+            if answer == 'no':
+                record_negative(question_row['no_respondents'], respondent_key, respondent, question_text)
+                record_negative(teacher['no_respondents'], respondent_key, respondent, question_text)
+                if age_group in ('kids', 'teen', 'adult'):
+                    record_negative(class_age_groups[class_age_key]['no_respondents'], respondent_key, respondent, question_text)
             groups[class_key][count_field] += 1
             groups[class_key]['sum'] += 1 if answer == 'yes' else -1
             groups[class_key]['count'] += 1
@@ -994,31 +1194,55 @@ def _build_survey_report(response_items):
             'response_count': values['response_count'], 'yes_count': values['yes_count'],
             'no_count': values['no_count'], 'count': values['count'],
             'satisfaction_percent': round(values['yes_count'] * 100 / total_answers, 1) if total_answers else 0,
+            'no_respondents': list(values['no_respondents'].values()),
+            'term_class_count': term_class_counts.get(teacher_name, 0),
+            'surveyed_class_count': len(surveyed_class_slots.get(teacher_name, set())),
             'age_groups': age_groups,
         })
-    teacher_summary.sort(key=lambda item: (-item['satisfaction_percent'], item['teacher']))
+    all_yes = sum(item['yes_count'] for item in teacher_summary)
+    all_answers = sum(item['yes_count'] + item['no_count'] for item in teacher_summary)
+    baseline_satisfaction = all_yes * 100 / all_answers if all_answers else 0
+    for item in teacher_summary:
+        class_coverage = (min(1, item['surveyed_class_count'] / item['term_class_count'])
+                          if item['term_class_count'] else 1)
+        item['class_coverage_percent'] = round(class_coverage * 100, 1)
+        # Shrink low-coverage rates toward the term-wide mean; fully covered teachers retain their observed rate.
+        item['ranking_score'] = round(
+            baseline_satisfaction + (item['satisfaction_percent'] - baseline_satisfaction) * class_coverage, 1
+        )
+    teacher_summary.sort(key=lambda item: (-item['ranking_score'], -item['satisfaction_percent'], item['teacher']))
+    for rank, item in enumerate(teacher_summary, start=1):
+        item['rank'] = rank
 
     question_summary = []
     for key, values in question_groups.items():
         total = values['count']
         question_summary.append({
             'key': '|'.join(map(str, key)), **values,
+            'no_respondents': list(values['no_respondents'].values()),
             'yes_percent': round(values['yes_count'] * 100 / total, 1) if total else 0,
             'no_percent': round(values['no_count'] * 100 / total, 1) if total else 0,
             'satisfaction_percent': round(values['yes_count'] * 100 / total, 1) if total else 0,
         })
-    question_summary.sort(key=lambda item: (item['teacher'], item['level'], item['age_group'], str(item['question'])))
+    positions = {question.id: (question.sort_order, question.id) for question in question_map.values()}
+    question_summary.sort(key=lambda item: (
+        item['teacher'], item['level'], item['age_group'], positions.get(item['question_id'], (10 ** 9, 0)),
+    ))
 
     class_age_summary = []
     for key, values in class_age_groups.items():
         total = values['yes_count'] + values['no_count']
         class_age_summary.append({
             'key': '|'.join(key), **values,
+            'no_respondents': list(values['no_respondents'].values()),
             'yes_percent': round(values['yes_count'] * 100 / total, 1) if total else 0,
             'no_percent': round(values['no_count'] * 100 / total, 1) if total else 0,
             'satisfaction_percent': round(values['yes_count'] * 100 / total, 1) if total else 0,
         })
     class_age_summary.sort(key=lambda item: (item['teacher'], item['level'], item['age_group']))
+
+    feedback_comment_rows = list(feedback_comments.values())
+    feedback_comment_rows.sort(key=lambda item: (item['teacher'], item['level'], item['class_number'], item['student_name']))
 
     yes_count = sum(item['yes_count'] for item in teacher_summary)
     no_count = sum(item['no_count'] for item in teacher_summary)
@@ -1034,17 +1258,22 @@ def _build_survey_report(response_items):
             **values,
             'satisfaction_percent': round(values['yes_count'] * 100 / age_count, 1) if age_count else 0,
         }
+    overall_no_respondents = {}
+    for teacher_values in teacher_groups.values():
+        overall_no_respondents.update(teacher_values['no_respondents'])
     overall_summary = {
         'key': 'overall', 'teacher': 'مجموع همه استادان',
         'response_count': sum(item['response_count'] for item in teacher_summary),
         'yes_count': yes_count, 'no_count': no_count, 'count': total_answers,
         'satisfaction_percent': round(yes_count * 100 / total_answers, 1) if total_answers else 0,
+        'no_respondents': list(overall_no_respondents.values()),
         'age_groups': overall_age_groups,
     }
     return {
         'groups': result, 'teacher_summary': teacher_summary,
         'overall_summary': overall_summary, 'question_summary': question_summary,
         'class_age_summary': class_age_summary,
+        'feedback_comments': feedback_comment_rows,
         'total_completed': len(response_items),
     }
 
@@ -1061,7 +1290,7 @@ class SurveyReportView(APIView):
         responses, error = _survey_report_responses(request, survey)
         if error:
             return error
-        payload = _build_survey_report(list(responses))
+        payload = _build_survey_report(list(responses), term_id=survey.term_id)
         payload.update(_survey_report_filter_options(survey))
         return Response(payload)
 
@@ -1080,7 +1309,7 @@ class SurveyReportExcelView(APIView):
         if error:
             return error
         response_items = list(responses)
-        report = _build_survey_report(response_items)
+        report = _build_survey_report(response_items, term_id=survey.term_id)
         try:
             from io import BytesIO
             from openpyxl import Workbook
@@ -1092,15 +1321,17 @@ class SurveyReportExcelView(APIView):
         summary = workbook.active
         summary.title = 'رضایت استادان'
         summary.append([
-            'ترم', 'استاد', 'نظرسنجی تکمیل‌شده', 'پاسخ بله', 'پاسخ خیر', 'مجموع پاسخ‌ها',
-            'درصد رضایت کل', 'رضایت کودک ٪', 'رضایت نوجوان ٪', 'رضایت بزرگسال ٪',
+            'ترم', 'استاد', 'رتبهٔ تعدیل‌شده', 'شاخص تعدیل‌شده ٪', 'کلاس‌های ترم', 'کلاس‌های دارای پاسخ', 'پوشش کلاس ٪',
+            'نظرسنجی تکمیل‌شده', 'پاسخ بله', 'پاسخ خیر', 'مجموع پاسخ‌ها', 'درصد رضایت کل',
+            'رضایت کودک ٪', 'رضایت نوجوان ٪', 'رضایت بزرگسال ٪',
         ])
         summary_rows = [*report['teacher_summary'], report['overall_summary']]
         for item in summary_rows:
             ages = item.get('age_groups', {})
             summary.append([
-                survey.term.title, item['teacher'], item['response_count'], item['yes_count'],
-                item['no_count'], item['count'], item['satisfaction_percent'],
+                survey.term.title, item['teacher'], item.get('rank', ''), item.get('ranking_score', item['satisfaction_percent']),
+                item.get('term_class_count', ''), item.get('surveyed_class_count', ''), item.get('class_coverage_percent', ''),
+                item['response_count'], item['yes_count'], item['no_count'], item['count'], item['satisfaction_percent'],
                 ages.get('kids', {}).get('satisfaction_percent', 0),
                 ages.get('teen', {}).get('satisfaction_percent', 0),
                 ages.get('adult', {}).get('satisfaction_percent', 0),
@@ -1132,6 +1363,15 @@ class SurveyReportExcelView(APIView):
                 item['count'], item['satisfaction_percent'],
             ])
 
+        feedback = workbook.create_sheet('انتقاد و پیشنهادها')
+        feedback.append(['ترم', 'استاد', 'سطح', 'شماره کلاس', 'گروه سنی', 'نظرات ثبت‌شده'])
+        for item in report.get('feedback_comments', []):
+            feedback.append([
+                survey.term.title, item['teacher'], item['level'], item['class_number'],
+                age_labels.get(item['age_group'], item['age_group']), ' | '.join(item['comments']),
+            ])
+
+        feedback_question_ids = set(ClassSurveyQuestion.objects.filter(is_feedback=True).values_list('id', flat=True))
         detail = workbook.create_sheet('جزئیات پاسخ‌ها')
         detail.append([
             'ترم', 'استاد', 'سطح', 'گروه سنی', 'نام زبان‌آموز', 'شماره تماس',
@@ -1139,7 +1379,12 @@ class SurveyReportExcelView(APIView):
         ])
         for item in response_items:
             yes_count = no_count = 0
-            for value in (item.answers or {}).values():
+            for raw_question_id, value in (item.answers or {}).items():
+                try:
+                    if int(raw_question_id) in feedback_question_ids:
+                        continue
+                except (TypeError, ValueError):
+                    pass
                 answer = value.get('answer') if isinstance(value, dict) else value
                 if answer == 'yes': yes_count += 1
                 elif answer == 'no': no_count += 1
@@ -1174,13 +1419,83 @@ class SurveyReportExcelView(APIView):
         response['Content-Disposition'] = f'attachment; filename="class-survey-teachers-{survey.term_id}.xlsx"'
         return response
 
+class SurveyTeacherExcelView(APIView):
+    """فرمت اکسل قابل ارسال برای استاد: ?teacher=نام → یک فایل؛ بدون آن → zip همهٔ استادان."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, survey_id):
+        if not _allowed(request):
+            return Response({'error': 'دسترسی ندارید'}, status=403)
+        survey = ClassSurveyList.objects.select_related('term').filter(pk=survey_id).first()
+        if not survey:
+            return Response({'error': 'لیست نظرسنجی پیدا نشد'}, status=404)
+        responses, error = _survey_report_responses(request, survey)
+        if error:
+            return error
+        by_teacher = defaultdict(list)
+        for item in responses:
+            by_teacher[(item.class_slot.teacher_name or '').strip() or 'بدون استاد'].append(item)
+        if not by_teacher:
+            return Response({'error': 'برای این انتخاب، نظرسنجی تکمیل‌شده‌ای وجود ندارد'}, status=404)
+        try:
+            from .survey_teacher_export import build_teacher_workbook, zip_files
+        except ImportError:
+            return Response({'error': 'کتابخانهٔ openpyxl روی سرور نصب نیست؛ برای ساخت خروجی XLSX آن را نصب کنید.'}, status=503)
+
+        _ensure_questions()
+        questions = list(ClassSurveyQuestion.objects.filter(active=True))
+        teacher_ids = {
+            ' '.join(_name(user).split()).casefold(): user.id
+            for user in User.objects.filter(role__in=User.TEACHER_LIKE_ROLES)
+        }
+        term_code = f'{survey.term.year}-{survey.term.term_number}'
+        files = [(
+            f'نظرسنجی {teacher} - ترم {term_code}',
+            build_teacher_workbook(
+                teacher, teacher_ids.get(' '.join(teacher.split()).casefold()), term_code, items, questions,
+                lambda item: _age_group(item.class_slot.assigned_level or item.student.language_level or ''),
+            ),
+        ) for teacher, items in sorted(by_teacher.items())]
+
+        if request.query_params.getlist('teacher') and len(files) == 1:
+            response = HttpResponse(files[0][1], content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+            response['Content-Disposition'] = f'attachment; filename="survey-teacher-{term_code}.xlsx"'
+        else:
+            response = HttpResponse(zip_files(files), content_type='application/zip')
+            response['Content-Disposition'] = f'attachment; filename="survey-teachers-{term_code}.zip"'
+        return response
+
+
+def _move_question(question, step):
+    """جابجایی سوال داخل ردهٔ خودش؛ شناسهٔ سوال ثابت می‌ماند پس پاسخ‌های ثبت‌شده دست نمی‌خورند."""
+    with transaction.atomic():
+        if question.is_feedback:
+            return
+        items = list(
+            ClassSurveyQuestion.objects.select_for_update()
+            .filter(age_group=question.age_group, active=True, is_feedback=False).order_by('sort_order', 'id')
+        )
+        ids = [item.id for item in items]
+        if question.id not in ids:
+            return
+        index = ids.index(question.id)
+        target = index + step
+        if not 0 <= target < len(items):
+            return
+        items[index], items[target] = items[target], items[index]
+        for number, item in enumerate(items, 1):
+            item.sort_order = number
+        ClassSurveyQuestion.objects.bulk_update(items, ['sort_order'])
+
+
 class SurveyQuestionView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
         if not _allowed(request):
             return Response({'error': 'دسترسی ندارید'}, status=403)
-        return Response(_questions(request.query_params.get('age_group')))
+        include_inactive = request.query_params.get('include_inactive') in ('1', 'true', 'yes')
+        return Response(_questions(request.query_params.get('age_group'), include_inactive=include_inactive))
 
     def post(self, request):
         if not can_edit_menu(request.user, 'class-management'):
@@ -1188,29 +1503,46 @@ class SurveyQuestionView(APIView):
         text = str(request.data.get('text') or '').strip()
         if not text:
             return Response({'error': 'متن سوال الزامی است'}, status=400)
+        age_group = request.data.get('age_group') or 'all'
+        is_feedback = bool(request.data.get('is_feedback', False))
+        if is_feedback:
+            text = 'انتقاد یا پیشنهادی دارید؟'
+            ClassSurveyQuestion.objects.filter(age_group=age_group, is_feedback=True).update(active=False)
         question = ClassSurveyQuestion.objects.create(
-            age_group=request.data.get('age_group') or 'all', text=text,
-            sort_order=int(request.data.get('sort_order') or 0),
+            age_group=age_group, text=text,
+            sort_order=int(request.data.get('sort_order') or 0), is_feedback=is_feedback,
         )
         return Response({
             'id': question.id, 'age_group': question.age_group, 'text': question.text,
-            'sort_order': question.sort_order,
+            'sort_order': question.sort_order, 'active': question.active, 'is_feedback': question.is_feedback,
         }, status=201)
 
     def patch(self, request, pk):
         if not can_edit_menu(request.user, 'class-management'):
             return Response({'error': 'دسترسی ویرایش ندارید'}, status=403)
         question = ClassSurveyQuestion.objects.get(pk=pk)
-        question.text = str(request.data.get('text', question.text)).strip()
+        move = request.data.get('move')
+        if move is not None:
+            if move not in ('up', 'down'):
+                return Response({'error': 'جهت جابجایی نامعتبر است'}, status=400)
+            _move_question(question, -1 if move == 'up' else 1)
+            return Response({'ok': True, 'questions': _questions()})
+        question.text = 'انتقاد یا پیشنهادی دارید؟' if question.is_feedback else str(request.data.get('text', question.text)).strip()
         question.age_group = request.data.get('age_group', question.age_group)
         question.active = bool(request.data.get('active', question.active))
+        if 'is_feedback' in request.data:
+            question.is_feedback = bool(request.data.get('is_feedback'))
+            if question.is_feedback:
+                question.text = 'انتقاد یا پیشنهادی دارید؟'
+                ClassSurveyQuestion.objects.filter(age_group=question.age_group, is_feedback=True).exclude(pk=question.pk).update(active=False)
         question.save()
-        return Response({'ok': True})
+        return Response({'ok': True, 'question': _questions(include_inactive=True)})
 
     def delete(self, request, pk):
         if not can_edit_menu(request.user, 'class-management'):
             return Response({'error': 'دسترسی ویرایش ندارید'}, status=403)
-        ClassSurveyQuestion.objects.filter(pk=pk).delete()
+        # حذف نرم: متن سؤال برای پاسخ‌های قدیمی و گزارش‌های تاریخی حفظ می‌شود.
+        ClassSurveyQuestion.objects.filter(pk=pk).update(active=False)
         return Response(status=204)
 
 
@@ -1255,7 +1587,7 @@ class TeacherSurveyResultsView(APIView):
                     qid = str(raw_qid)
                     answer = raw_value.get('answer') if isinstance(raw_value, dict) else raw_value
                     note = str(raw_value.get('note') or '').strip() if isinstance(raw_value, dict) else ''
-                    text = question_map.get(qid, f'سؤال {qid}')
+                    text = question_map.get(qid) or (raw_value.get('question_text', '').strip() if isinstance(raw_value, dict) else '') or f'سؤال {qid}'
                     if answer in ('yes', 'no'):
                         questions[qid]['question'] = text
                         questions[qid]['yes_count' if answer == 'yes' else 'no_count'] += 1
@@ -1271,7 +1603,8 @@ class TeacherSurveyResultsView(APIView):
                     'yes_count': values['yes_count'], 'no_count': values['no_count'], 'count': total,
                     'yes_percent': percent(values['yes_count'], total), 'no_percent': percent(values['no_count'], total),
                 })
-            question_rows.sort(key=lambda row: int(row['question_id']) if row['question_id'].isdigit() else 0)
+            positions = {str(q.id): number for number, q in enumerate(ClassSurveyQuestion.objects.all())}
+            question_rows.sort(key=lambda row: positions.get(row['question_id'], 10 ** 9))
             yes = sum(row['yes_count'] for row in question_rows)
             no = sum(row['no_count'] for row in question_rows)
             all_yes, all_no, all_responses = all_yes + yes, all_no + no, all_responses + len(by_slot.get(slot.id, []))

@@ -90,8 +90,8 @@ class DailyTaskSerializer(serializers.ModelSerializer):
     deadline_at = serializers.SerializerMethodField()
     class Meta:
         model = DailyTask
-        fields = ['id', 'title', 'body', 'link_label', 'link_url', 'start_date', 'start_time', 'end_date', 'end_time', 'repeat_daily', 'assigned_to', 'assigned_employee_names', 'audience_mode', 'audience_label', 'is_information', 'show_body_with_title', 'is_active', 'created_at', 'created_at_jalali', 'deadline_at', 'archive_completed_at', 'archive_completed_by', 'completed', 'completed_at_jalali', 'completion_details', 'assigned_to_me', 'replies']
-        read_only_fields = ['created_at', 'created_at_jalali', 'deadline_at', 'assigned_employee_names', 'audience_label', 'completed', 'completed_at_jalali', 'completion_details', 'assigned_to_me', 'replies']
+        fields = ['id', 'title', 'body', 'link_label', 'link_url', 'start_date', 'start_time', 'end_date', 'end_time', 'repeat_daily', 'assigned_to', 'assigned_employee_names', 'audience_mode', 'audience_label', 'is_information', 'show_body_with_title', 'is_active', 'is_starred', 'created_at', 'created_at_jalali', 'deadline_at', 'archive_completed_at', 'archive_completed_by', 'completed', 'completed_at_jalali', 'completion_details', 'assigned_to_me', 'replies']
+        read_only_fields = ['is_starred', 'created_at', 'created_at_jalali', 'deadline_at', 'assigned_employee_names', 'audience_label', 'completed', 'completed_at_jalali', 'completion_details', 'assigned_to_me', 'replies']
     def get_archive_completion(self, obj):
         return obj.completions.select_related('employee').order_by('-completed_at').first()
     def get_archive_completed_at(self, obj):

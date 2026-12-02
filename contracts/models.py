@@ -104,6 +104,25 @@ class StaffContractDocument(models.Model):
         return super().delete(*args, **kwargs)
 
 
+class StaffDocumentCheck(models.Model):
+    """تیک تحویل هر مدرک برای هر فرد — مستقل از قرارداد، تا با نبودن/تمدید قرارداد از بین نرود."""
+
+    kind = models.CharField(max_length=10, choices=StaffContract.Kind.choices)
+    user = models.ForeignKey(
+        django_settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="+",
+    )
+    title = models.CharField(max_length=500)
+    checked = models.BooleanField(default=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["kind", "user", "title"], name="uniq_staff_doc_check"),
+        ]
+
+
 class ContractTemplate(models.Model):
     """بندهای پیش‌فرض و مقادیر پیش‌فرض قابل‌ویرایش (برای هر نوع قرارداد یک رکورد).
     خالی بودن یعنی از متن پیش‌فرض داخل برنامه استفاده شود.

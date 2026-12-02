@@ -4,6 +4,7 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from django.utils import timezone
+from django.db import transaction
 from django.db.models import Q, Count, Sum
 from .models import NewLead, NewLeadFollowup, UnregisteredStudent, UnregisteredStudentFollowup, DropoutFollowup, Debtor, DebtorFollowup, DiscountedPerson, build_identity_key, build_person_key, get_current_term
 from .serializers import (
@@ -38,6 +39,11 @@ ARCHIVE_KEEP_DAYS = 5
 def purge_old_archives():
     """سوابق حل‌شده برای بایگانی بر اساس ترم نگهداری می‌شوند و اینجا سخت‌حذف نمی‌شوند."""
     return None
+
+
+def _delete_followup_notices(label, employee_ids):
+    from notifications.followup_tasks import delete_followup_notices
+    return delete_followup_notices(label, employee_ids)
 
 
 
@@ -238,7 +244,12 @@ class NewLeadDetailView(generics.RetrieveUpdateDestroyAPIView):
     def update(self, request, *args, **kwargs):
         if self._forbidden_if_not_admin(request):
             return Response({'error': 'دسترسی ندارید'}, status=status.HTTP_403_FORBIDDEN)
-        return super().update(request, *args, **kwargs)
+        instance = self.get_object()
+        previous_employee_id = instance.assigned_to_id
+        response = super().update(request, *args, **kwargs)
+        if response.status_code < 400 and previous_employee_id and request.data.get('assigned_to') in (None, '', 0, '0'):
+            _delete_followup_notices('لیست انتظار', [previous_employee_id])
+        return response
 
     def destroy(self, request, *args, **kwargs):
         if self._forbidden_if_not_admin(request):
@@ -384,9 +395,12 @@ class UnregisteredStudentListView(generics.ListCreateAPIView):
             ids = request.data.get('ids') or []
             if not isinstance(ids, list) or not ids:
                 return Response({'error': 'شناسه‌ای برای حذف ارجاع ارسال نشده است'}, status=status.HTTP_400_BAD_REQUEST)
-            cleared = UnregisteredStudent.objects.filter(
+            rows = UnregisteredStudent.objects.filter(
                 pk__in=ids[:5000], status=UnregisteredStudent.Status.TRACKING,
-            ).exclude(assigned_to__isnull=True).update(assigned_to=None)
+            ).exclude(assigned_to__isnull=True)
+            employee_ids = list(rows.values_list('assigned_to_id', flat=True).distinct())
+            cleared = rows.update(assigned_to=None)
+            _delete_followup_notices('ثبت‌نام‌نکرده‌ها', employee_ids)
             return Response({'cleared': cleared})
         if isinstance(request.data, dict) and (
             request.data.get('bulk_from_waiting')
@@ -1169,9 +1183,12 @@ class DebtorListView(generics.ListCreateAPIView):
             ids = request.data.get('ids') or []
             if not isinstance(ids, list) or not ids:
                 return Response({'error': 'شناسه‌ای برای حذف ارجاع ارسال نشده است'}, status=status.HTTP_400_BAD_REQUEST)
-            cleared = Debtor.objects.filter(
+            rows = Debtor.objects.filter(
                 pk__in=ids[:5000], status=Debtor.Status.PENDING,
-            ).exclude(assigned_to__isnull=True).update(assigned_to=None)
+            ).exclude(assigned_to__isnull=True)
+            employee_ids = list(rows.values_list('assigned_to_id', flat=True).distinct())
+            cleared = rows.update(assigned_to=None)
+            _delete_followup_notices('بدهکاران', employee_ids)
             return Response({'cleared': cleared})
         data = request.data.copy()
         data.pop('confirm_new_term', None)
@@ -2214,6 +2231,143 @@ class EmployeeFollowupProgressView(APIView):
         survey = ClassSurveyResponse.objects.filter(survey_list__term_id=term_id, assigned_to_id=employee_id)
         add('class-survey', survey.count(), survey.filter(completed=True).count())
         return Response({'employee_id': employee_id, 'term_id': term_id, 'items': items})
+
+
+def _followup_querysets(term_id, employee_id=None):
+    """برای هر عنوان: (کل ارجاع‌شده‌ها، ارجاع‌شده‌های انجام‌شده) در کل کارکنان."""
+    from class_management.models import ClassSurveyResponse, DropoutExtractFollowUp
+    who = {'assigned_to_id': employee_id} if employee_id else {'assigned_to__isnull': False}
+    waiting = NewLead.objects.filter(**who).exclude(status=NewLead.Status.CANCELLED)
+    unregistered = UnregisteredStudent.objects.filter(term_id=term_id, **who).exclude(status=UnregisteredStudent.Status.REGISTERED)
+    debtors = Debtor.objects.filter(term_id=term_id, **who).exclude(status=Debtor.Status.SETTLED)
+    dropout = DropoutExtractFollowUp.objects.filter(term_id=term_id, **who).exclude(not_coming=True)
+    survey = ClassSurveyResponse.objects.filter(survey_list__term_id=term_id, **who)
+    return {
+        'waiting-list': (waiting, waiting.filter(Q(followup1_at__isnull=False) | Q(registered_at__isnull=False))),
+        'unregistered': (unregistered, unregistered.filter(followups__isnull=False).distinct()),
+        'debtors': (debtors, debtors.filter(followups__isnull=False).distinct()),
+        'consecutive-dropouts': (dropout, dropout.filter(Q(contacted=True) | Q(not_coming=True))),
+        'class-survey': (survey, survey.filter(completed=True)),
+    }
+
+
+def _round_payload(round_obj):
+    import jdatetime
+    local = timezone.localtime(round_obj.completed_at)
+    j = jdatetime.datetime.fromgregorian(datetime=local)
+    completed_by = round_obj.completed_by
+    completed_by_name = completed_by.get_full_name().strip() if completed_by else ''
+    if not completed_by_name and completed_by:
+        completed_by_name = completed_by.username
+    return {
+        'completed_at': round_obj.completed_at.isoformat(),
+        'date': j.strftime('%Y/%m/%d'),
+        'time': j.strftime('%H:%M'),
+        'completed_by_name': completed_by_name,
+    }
+
+
+class EmployeeFollowupRoundView(APIView):
+    """وقتی همهٔ مواردِ ارجاع‌شدهٔ یک عنوان پیگیری انجام شد، «تمام شد» با تاریخ و ساعت ثبت می‌شود؛
+    با «شروع پیگیری جدید» ارجاع‌های آن عنوان پاک و عنوان برای ایجاد پیگیری تازه آماده می‌شود."""
+    permission_classes = [IsAuthenticated]
+
+    def _allowed(self, request):
+        return can_edit_menu(request.user, 'followups') or can_edit_menu(request.user, 'new-leads')
+
+    def get(self, request):
+        if not self._allowed(request):
+            return Response({'error': 'دسترسی ندارید'}, status=status.HTTP_403_FORBIDDEN)
+        try:
+            term_id = int(request.query_params.get('term_id'))
+        except (TypeError, ValueError):
+            return Response({'items': {}})
+        from .models import EmployeeFollowupRound
+        try:
+            employee_id = int(request.query_params.get('employee_id')) if request.query_params.get('employee_id') else None
+        except (TypeError, ValueError):
+            employee_id = None
+        items = {}
+        for key, (total_qs, done_qs) in _followup_querysets(term_id, employee_id).items():
+            total, done = total_qs.count(), done_qs.count()
+            open_round = EmployeeFollowupRound.objects.filter(term_id=term_id, followup_type=key, employee_id=employee_id, closed_at__isnull=True).select_related('completed_by').first()
+            finished = total > 0 and done >= total
+            if finished and open_round is None:
+                open_round = EmployeeFollowupRound.objects.create(term_id=term_id, followup_type=key, employee_id=employee_id, completed_by=request.user)
+            elif not finished and open_round is not None:
+                # سابقهٔ آخرین تکمیل حفظ می‌شود؛ فقط با ارجاع/دستور جدید این دور بسته می‌شود.
+                open_round.closed_at = timezone.now()
+                open_round.closed_by = request.user
+                open_round.save(update_fields=['closed_at', 'closed_by'])
+                open_round = None
+            payload = {'total': total, 'completed': min(done, total), 'finished': finished, **(_round_payload(open_round) if open_round else {})}
+            if not employee_id:
+                employee_ids = list(total_qs.order_by().values_list('assigned_to_id', flat=True).distinct())
+                employee_items = []
+                for assigned_employee_id in employee_ids:
+                    employee_total_qs, employee_done_qs = _followup_querysets(term_id, assigned_employee_id)[key]
+                    employee_total, employee_done = employee_total_qs.count(), employee_done_qs.count()
+                    if employee_total <= 0:
+                        continue
+                    employee_round = EmployeeFollowupRound.objects.filter(
+                        term_id=term_id, followup_type=key, employee_id=assigned_employee_id,
+                        closed_at__isnull=True,
+                    ).select_related('completed_by').first()
+                    employee_finished = employee_done >= employee_total
+                    if employee_finished and employee_round is None:
+                        employee_round = EmployeeFollowupRound.objects.create(
+                            term_id=term_id, followup_type=key, employee_id=assigned_employee_id,
+                            completed_by=request.user,
+                        )
+                    elif not employee_finished and employee_round is not None:
+                        employee_round.closed_at = timezone.now()
+                        employee_round.closed_by = request.user
+                        employee_round.save(update_fields=['closed_at', 'closed_by'])
+                        employee_round = None
+                    if employee_round:
+                        employee_items.append({
+                            'employee_id': assigned_employee_id,
+                            'total': employee_total,
+                            'completed': min(employee_done, employee_total),
+                            **_round_payload(employee_round),
+                        })
+                payload['employee_completions'] = employee_items
+            items[key] = payload
+        return Response({'term_id': term_id, 'items': items})
+
+    def post(self, request):
+        if not self._allowed(request):
+            return Response({'error': 'دسترسی ندارید'}, status=status.HTTP_403_FORBIDDEN)
+        try:
+            term_id = int(request.data.get('term_id'))
+        except (TypeError, ValueError):
+            return Response({'error': 'ترم نامعتبر است'}, status=status.HTTP_400_BAD_REQUEST)
+        key = request.data.get('followup_type')
+        try:
+            employee_id = int(request.data.get('employee_id')) if request.data.get('employee_id') else None
+        except (TypeError, ValueError):
+            return Response({'error': 'کارمند نامعتبر است'}, status=status.HTTP_400_BAD_REQUEST)
+        querysets = _followup_querysets(term_id, employee_id)
+        if key not in querysets:
+            return Response({'error': 'عنوان پیگیری نامعتبر است'}, status=status.HTTP_400_BAD_REQUEST)
+        total_qs, done_qs = querysets[key]
+        force_clear = request.data.get('action') == 'clear'  # برداشتن ارجاع‌ها حتی وقتی صددرصد انجام نشده است
+        if total_qs.count() == 0:
+            return Response({'error': 'موردی برای برداشتن ارجاع نیست'}, status=status.HTTP_400_BAD_REQUEST)
+        if not force_clear and done_qs.count() < total_qs.count():
+            return Response({'error': 'این پیگیری هنوز تمام نشده است'}, status=status.HTTP_400_BAD_REQUEST)
+        from .models import EmployeeFollowupRound
+        employee_ids = list(total_qs.order_by().values_list('assigned_to_id', flat=True).distinct())
+        with transaction.atomic():
+            cleared = total_qs.model.objects.filter(pk__in=list(total_qs.values_list('pk', flat=True))).update(assigned_to=None)
+            EmployeeFollowupRound.objects.filter(term_id=term_id, followup_type=key, employee_id=employee_id, closed_at__isnull=True).update(closed_at=timezone.now(), closed_by=request.user)
+        labels = {
+            'unregistered': 'ثبت‌نام‌نکرده‌ها', 'debtors': 'بدهکاران', 'waiting-list': 'لیست انتظار',
+            'consecutive-dropouts': 'ریزشی‌های متوالی', 'class-survey': 'نظرسنجی کلاس‌ها',
+            'graduate-information': 'ارسال و دریافت اطلاعات فارغ‌التحصیلان',
+        }
+        _delete_followup_notices(labels.get(key, key), employee_ids)
+        return Response({'ok': True, 'cleared': cleared})
 
 
 class EmployeeFollowupTermListView(APIView):

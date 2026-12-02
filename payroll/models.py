@@ -318,6 +318,18 @@ class MonthlyPayroll(models.Model):
             return 0
         return sp.child_allowance * self.children_count
 
+    def _leave_usage_this_month(self):
+        """مصرف مرخصی روزانهٔ همین ماه، به تفکیک داخل سهمیه و مازاد سهمیه."""
+        return daily_leave_usage_by_month(self.user, self.jalali_year).get(self.jalali_month) or _empty_leave_usage()
+
+    @property
+    def excess_daily_leave_days_this_month(self):
+        return self._leave_usage_this_month()['excess_days']
+
+    @property
+    def excess_daily_leave_hours_this_month(self):
+        return round(self._leave_usage_this_month()['excess_hours'], 2)
+
     @property
     def auto_worked_hours(self):
         """
@@ -340,8 +352,10 @@ class MonthlyPayroll(models.Model):
         # فقط مرخصی روزانه‌ی صبح/عصر/ترکیبی جزو کارکرد است؛
         # مرخصی ساعتی صرفاً گزارش می‌شود و نباید به مجموع کارکرد ماهانه اضافه شود.
         total += self.approved_daily_leave_hours_this_month
+        # مرخصی مازاد سهمیه اینجا دوباره کم نمی‌شود (اصلاً به کارکرد اضافه نشده است)؛
+        # اثر مالی آن فقط یک‌بار، به‌صورت کسرکار ساعتی، در فیش اعمال می‌شود.
         total += self.holiday_work_hours
-        return round(total, 2)
+        return round(max(0.0, total), 2)
 
     @property
     def effective_worked_hours(self):
@@ -352,7 +366,9 @@ class MonthlyPayroll(models.Model):
              jdatetime.date.fromgregorian(date=log.date).month == self.jalali_month)
             for log in month_logs
         )
-        return self.auto_worked_hours if has_attendance else round(float(self.worked_hours or 0), 2)
+        if has_attendance:
+            return self.auto_worked_hours
+        return round(max(0.0, float(self.worked_hours or 0)), 2)
 
     @property
     def minimum_monthly_hours(self):
@@ -364,6 +380,11 @@ class MonthlyPayroll(models.Model):
 
     @property
     def automatic_shortfall_hours(self):
+        # مرخصی روزانهٔ مازاد بر اساس شیفت همان روز (صبح/عصر/ترکیبی) کسرکار ساعتی می‌شود و
+        # به کم‌کاریِ ثبت‌شدهٔ همین ماه اضافه می‌شود. مرخصیِ داخل سهمیه کسرکار ندارد.
+        excess_leave_hours = float(self.excess_daily_leave_hours_this_month or 0)
+        if excess_leave_hours > 0:
+            return round(excess_leave_hours + float(self.undertime_hours or 0), 2)
         return round(max(0.0, self.minimum_monthly_hours - float(self.effective_worked_hours or 0)), 2)
 
     @property
@@ -372,8 +393,13 @@ class MonthlyPayroll(models.Model):
 
     @property
     def effective_undertime_hours(self):
-        if float(self.undertime_hours or 0) > 0:
-            return round(float(self.undertime_hours), 2)
+        manual = float(self.undertime_hours or 0)
+        # کسرکار مرخصی مازاد مستقیماً به ساعت شیفت است (بدون سقف) و با کم‌کاری دستی جمع می‌شود.
+        excess_leave_hours = self.excess_daily_leave_hours_this_month
+        if excess_leave_hours > 0:
+            return round(excess_leave_hours + manual, 2)
+        if manual > 0:
+            return round(manual, 2)
         sp = self._salary_profile
         shortfall = self.automatic_shortfall_hours
         if not sp or not shortfall:
@@ -384,6 +410,9 @@ class MonthlyPayroll(models.Model):
 
     @property
     def automatic_absence_days(self):
+        # برای مرخصی مازاد، کسر بر مبنای ساعت شیفت انجام می‌شود، نه یک روز کامل.
+        if self.excess_daily_leave_hours_this_month > 0:
+            return 0
         sp = self._salary_profile
         if not sp:
             return 0
@@ -393,18 +422,78 @@ class MonthlyPayroll(models.Model):
     def effective_overtime_hours(self):
         return round(float(self.overtime_hours), 2) if float(self.overtime_hours or 0) > 0 else self.automatic_overtime_hours
 
+    def _year_payroll_records(self):
+        """فیش‌های ثبت‌شدهٔ همین کارمند در سال شمسی جاری برای جمع سالانه."""
+        return MonthlyPayroll.objects.filter(user=self.user, jalali_year=self.jalali_year).order_by('jalali_month', 'id')
+
+    @property
+    def monthly_work_adjustment_deduction(self):
+        """مبلغ کسرکار همین ماه، شامل کسر ساعتی و کسر روز ناشی از کسری کارکرد."""
+        return round(float(self.undertime_deduction or 0) + float(self.daily_wage or 0) * int(self.automatic_absence_days or 0))
+
+    def _leave_shortfall_without_payslip(self):
+        """ماه‌هایی از همین سال که مرخصی مازاد دارند ولی هنوز فیش ندارند."""
+        recorded = {record.jalali_month for record in self._year_payroll_records()}
+        result = []
+        for month, usage in daily_leave_usage_by_month(self.user, self.jalali_year).items():
+            if month not in recorded and usage['excess_hours'] > 0:
+                temp = MonthlyPayroll(user=self.user, jalali_year=self.jalali_year, jalali_month=month)
+                result.append((usage['excess_hours'], round(temp.hourly_wage * usage['excess_hours'])))
+        return result
+
+    @property
+    def annual_shortfall_hours_this_year(self):
+        """جمع کسرکار سال: فیش‌های ثبت‌شده + مرخصی مازادِ ماه‌های بدون فیش."""
+        total = sum(float(record.automatic_shortfall_hours or 0) for record in self._year_payroll_records())
+        total += sum(hours for hours, _ in self._leave_shortfall_without_payslip())
+        return round(total, 2)
+
+    @property
+    def annual_work_adjustment_deduction_this_year(self):
+        """جمع مبلغ کسرکار سال (مبنای کسر از عیدی و سنوات)."""
+        total = sum(float(record.monthly_work_adjustment_deduction or 0) for record in self._year_payroll_records())
+        total += sum(amount for _, amount in self._leave_shortfall_without_payslip())
+        return round(total)
+
+    @property
+    def annual_seniority_after_work_adjustment(self):
+        """سنوات سالانه پس از کسر جمع کسرکار سال؛ حداقل صفر."""
+        return max(0, round(float(self.seniority_base_annual or 0) - self.annual_work_adjustment_deduction_this_year))
+
+    @property
+    def annual_eidi_base_this_year(self):
+        """مبنای عیدی سالانه: معادل دو ماه مزد مبنا، متناسب با ماه‌های دارای فیش."""
+        total = 0.0
+        for record in self._year_payroll_records():
+            # سقف قانونی سه ماه مزد رعایت می‌شود؛ مبنای عیدی این سامانه دو ماه است.
+            total += min(float(record.gross_base_monthly or 0) * 2, float(record.gross_base_monthly or 0) * 3) / 12
+        return round(total)
+
+    @property
+    def annual_eidi_after_work_adjustment(self):
+        """عیدی سالانه پس از کسر جمع مبلغ کسرکار سال؛ حداقل صفر."""
+        return max(0, self.annual_eidi_base_this_year - self.annual_work_adjustment_deduction_this_year)
+
     @property
     def work_adjustment_explanation(self):
         shortfall = self.automatic_shortfall_hours
         overtime = self.automatic_overtime_hours
+        excess_days = self.excess_daily_leave_days_this_month
+        excess_hours = self.excess_daily_leave_hours_this_month
+        excess_note = (f'مرخصی مازاد سهمیه: {excess_days:g} روز، {excess_hours:g} ساعت؛ '
+                       'این مقدار به‌صورت کسرکار ساعتی از حقوق همین ماه کسر می‌شود.') if excess_hours else ''
         if shortfall:
+            if excess_hours:
+                return f'{excess_note} جمع کسرکار این ماه: {shortfall:g} ساعت.'.strip()
             sp = self._salary_profile
             threshold = float(sp.shortfall_leave_day_threshold) if sp else 5
             if shortfall >= threshold:
-                return f'کسری کارکرد: {shortfall:g} ساعت؛ به‌دلیل رسیدن کسری به حد {threshold:g} ساعت، یک روز از مرخصی استحقاقی کسر می‌شود و کسر ساعتی اعمال نمی‌شود.'
-            return f'کسری کارکرد: {shortfall:g} ساعت؛ کسر حقوق متناسب با {self.effective_undertime_hours:g} ساعت کم‌کاری اعمال می‌شود.'
-        if overtime or self.holiday_work_hours:
-            parts = []
+                base = f'کسری کارکرد: {shortfall:g} ساعت؛ به‌دلیل رسیدن کسری به حد {threshold:g} ساعت، یک روز از مرخصی استحقاقی کسر می‌شود و کسر ساعتی اعمال نمی‌شود.'
+                return f'{excess_note} {base}'.strip()
+            base = f'کسری کارکرد: {shortfall:g} ساعت؛ کسر حقوق متناسب با {self.effective_undertime_hours:g} ساعت کم‌کاری اعمال می‌شود.'
+            return f'{excess_note} {base}'.strip()
+        if overtime or self.holiday_work_hours or excess_note:
+            parts = [excess_note] if excess_note else []
             if overtime:
                 parts.append(f'اضافه‌کاری: {overtime:g} ساعت؛ مبلغ آن با ضریب اضافه‌کاری محاسبه می‌شود.')
             if self.holiday_work_hours:
@@ -512,17 +601,9 @@ class MonthlyPayroll(models.Model):
 
     @property
     def approved_daily_leave_hours_this_month(self):
-        """جمع ساعات اعتبار مرخصی‌های روزانه صبح/عصر/ترکیبی در همین ماه."""
-        total = 0
-        for r in self.user.leave_requests.filter(status='approved', leave_type=LeaveRequest.LeaveType.DAILY):
-            day = r.start_date
-            end = r.end_date or day
-            while day <= end:
-                jd = jdatetime.date.fromgregorian(date=day)
-                if jd.year == self.jalali_year and jd.month == self.jalali_month:
-                    total += float(r.credited_hours_for_date(day))
-                day += timedelta(days=1)
-        return round(total, 2)
+        """فقط ساعات مرخصی روزانهٔ داخل سهمیه به‌عنوان کارکرد منظور می‌شود."""
+        return round(self._leave_usage_this_month()['credited_hours'], 2)
+
 
     @property
     def approved_hourly_leave_hours_this_month(self):
@@ -579,7 +660,9 @@ class MonthlyPayroll(models.Model):
     @property
     def gross_pay(self):
         """حقوق ناخالص = (حقوق ساعتی × ساعت کارکرد) + اضافه‌کاری + پاداش + اضافه‌پرداخت"""
-        base = round(self.hourly_wage * float(self.effective_worked_hours))
+        # ساعات مرخصی مازاد در ناخالص دیده می‌شود و همان مبلغ در «کسر کم‌کاری» کم می‌شود؛
+        # یعنی دقیقاً یک‌بار از حقوق خالص اثر می‌گذارد.
+        base = round(self.hourly_wage * (float(self.effective_worked_hours) + self.excess_daily_leave_hours_this_month))
         return base + self.overtime_pay + self.holiday_work_pay + self.bonus_amount + self.extra_payment
 
     @property
@@ -690,6 +773,40 @@ class OfficeQrToken(models.Model):
         return f'QR ورود و خروج اداری — {self.created_at:%Y-%m-%d %H:%M}'
 
 
+def _empty_leave_usage():
+    return {'credited_hours': 0.0, 'excess_days': 0, 'excess_hours': 0.0, 'excess_morning_hours': 0.0, 'excess_evening_hours': 0.0}
+
+
+def daily_leave_usage_by_month(user, jalali_year):
+    """مرخصی‌های روزانهٔ تاییدشدهٔ یک سال، ماه‌به‌ماه. سهمیهٔ سالانه به ترتیب تاریخ مصرف می‌شود و
+    فقط روزهای بعد از تمام‌شدن سهمیه «مازاد» (کسرکار) حساب می‌شوند. اگر برای آن سال سقف مرخصی
+    تعریف نشده باشد، هیچ روزی مازاد نیست."""
+    balance = LeaveBalance.objects.filter(user=user, jalali_year=jalali_year).first()
+    limit = int(balance.annual_days) if balance else None
+    months, used_days = {}, 0
+    requests = user.leave_requests.filter(status='approved', leave_type=LeaveRequest.LeaveType.DAILY).order_by('start_date', 'id')
+    for request in requests:
+        day = request.start_date
+        end = request.end_date or day
+        while day <= end:
+            jd = jdatetime.date.fromgregorian(date=day)
+            if jd.year == jalali_year:
+                usage = months.setdefault(jd.month, _empty_leave_usage())
+                hours = float(request.credited_hours_for_date(day))
+                if limit is not None and used_days >= limit:
+                    is_morning = request.leave_shift == LeaveRequest.LeaveShift.MORNING
+                    if request.leave_shift == LeaveRequest.LeaveShift.MIXED:
+                        is_morning = (day - request.start_date).days < int(request.morning_days or 0)
+                    usage['excess_days'] += 1
+                    usage['excess_hours'] += hours
+                    usage['excess_morning_hours' if is_morning else 'excess_evening_hours'] += hours
+                else:
+                    usage['credited_hours'] += hours
+                used_days += 1
+            day += timedelta(days=1)
+    return months
+
+
 class LeaveBalance(models.Model):
     """
     سقف مرخصیِ مجاز هر کارمند در یک سال کاری شمسی — فقط توسط مدیر تعیین می‌شود.
@@ -740,6 +857,20 @@ class LeaveBalance(models.Model):
             if jd.year == self.jalali_year and jd.month == jalali_month:
                 total += r.days_count
         return total
+
+    @property
+    def monthly_leave_shortfall(self):
+        """کسرکار ناشی از مرخصی مازاد سهمیه، فقط ماه‌هایی که کسرکار دارند."""
+        return [
+            {
+                'jalali_month': month, 'month_label': PERSIAN_MONTHS[month - 1],
+                'days': usage['excess_days'], 'hours': round(usage['excess_hours'], 2),
+                'morning_hours': round(usage['excess_morning_hours'], 2),
+                'evening_hours': round(usage['excess_evening_hours'], 2),
+            }
+            for month, usage in sorted(daily_leave_usage_by_month(self.user, self.jalali_year).items())
+            if usage['excess_days']
+        ]
 
     @property
     def monthly_hourly_breakdown(self):

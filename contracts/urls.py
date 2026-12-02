@@ -6,7 +6,11 @@ from .views import (
 from .settlements import SettlementListCreateView, SettlementDetailView, SettlementFileView, SettlementDueView
 from .mobile_uploads import MobileStaffContractUploadView, MobileSettlementUploadView
 
+from .doc_checks import StaffDocumentCheckView, StaffDocTitlesView
+
 urlpatterns = [
+    path('staff-doc-checks/', StaffDocumentCheckView.as_view(), name='staff_doc_checks'),
+    path('staff-doc-titles/', StaffDocTitlesView.as_view(), name='staff_doc_titles'),
     path('settlements/', SettlementListCreateView.as_view(), name='settlement_list_create'),
     path('settlements/upload-by-contract-number/', MobileSettlementUploadView.as_view(), name='settlement_upload_by_contract_number'),
     path('settlements/due/', SettlementDueView.as_view(), name='settlement_due'),
