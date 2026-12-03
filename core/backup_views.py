@@ -2,8 +2,10 @@
 import json
 import hashlib
 import importlib.util
+import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -22,6 +24,7 @@ from rest_framework.views import APIView
 
 TASK_NAME = "Language School - Automatic Backup"
 _LOCK = threading.Lock()
+_LOCK_HISTORY = threading.Lock()
 
 
 def _backup_crypto():
@@ -59,7 +62,7 @@ def _config_path():
 
 def _default_config():
     root, *_ = _tool_paths()
-    return {"destination": "", "mode": "quick", "schedule_mode": "quick", "schedule_enabled": False, "frequency": "daily", "time": "02:00", "weekday": 0, "encryption_enabled": False, "encryption_secret_protected": "", "project_root": str(root), "python_executable": sys.executable}
+    return {"destination": "", "mode": "quick", "schedule_mode": "quick", "schedule_enabled": False, "frequency": "daily", "time": "02:00", "multiple_times_enabled": False, "extra_times": [], "weekday": 0, "encryption_enabled": False, "encryption_secret_protected": "", "project_root": str(root), "python_executable": sys.executable}
 
 
 def _public_config(config):
@@ -209,33 +212,213 @@ def _write_job(job_id, value):
             pass
 
 
+_RUNNING_JOBS = set()  # عملیاتی که thread آن در همین پردازهٔ Django زنده است
+_ACTIVE_STATES = ("queued", "running")
+
+
+def _timestamp(value):
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _pid_alive(pid, seen_at=None):
+    """بررسی امن زنده‌بودن پردازه. seen_at آخرین زمانی است که مطمئنیم پردازهٔ اصلی وجود داشته؛
+    اگر پردازهٔ فعلی بعد از آن ساخته شده باشد، فقط شمارهٔ PID دوباره استفاده شده است."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    # در ویندوز os.kill(pid, 0) بررسی وجود پردازه نیست (سیگنال Ctrl+C می‌فرستد).
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    kernel32.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ctypes.get_last_error() == 5 and seen_at is None  # Access denied
+    try:
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:  # STILL_ACTIVE
+            return False
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if seen_at is not None and kernel32.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
+            created = ((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime) / 1e7 - 11644473600
+            if created > seen_at + 5:
+                return False
+        return True
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _child_alive(job):
+    updated = _timestamp(job.get("updated_at"))
+    return bool(job.get("pid")) and updated is not None and _pid_alive(job.get("pid"), updated)
+
+
+def _job_alive(job_id, job):
+    if job_id in _RUNNING_JOBS or _child_alive(job):
+        return True
+    created = _timestamp(job.get("created_at"))
+    owner = job.get("server_pid")
+    if not owner:
+        try:
+            locked_id, locked_pid = (_job_dir() / "active.lock").read_text(encoding="ascii").strip().split("|", 1)
+            owner = locked_pid if locked_id == job_id else None
+        except (OSError, ValueError):
+            owner = None
+    if owner and str(owner) != str(os.getpid()) and _pid_alive(owner, created):
+        return True
+    # وضعیت‌های نسخهٔ قبلی PID موتور را ندارند؛ تا وقتی تازه به‌روز می‌شوند زنده فرض می‌شوند.
+    updated = _timestamp(job.get("updated_at"))
+    return not job.get("pid") and updated is not None and time.time() - updated < 60
+
+
+def _release_lock(job_id):
+    lock_path = _job_dir() / "active.lock"
+    try:
+        if lock_path.read_text(encoding="ascii").strip().startswith(job_id + "|"):
+            lock_path.unlink()
+    except (OSError, ValueError):
+        pass
+
+
+def _remove_partials(job):
+    for value in job.get("partial_paths") or []:
+        path = Path(str(value))
+        if path.name.endswith(".partial"):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _finish_dead_job(job_id, job, cancelled):
+    """بستن قطعی عملیاتی که دیگر هیچ پردازه‌ای آن را اجرا نمی‌کند."""
+    if cancelled:
+        message = "عملیات لغو شد."
+    else:
+        message = "عملیات قبلی به‌دلیل بسته‌شدن برنامه یا سیستم نیمه‌کاره ماند و متوقف شد."
+    final = {**job, "state": "cancelled" if cancelled else "failed", "message": message, "completed_at": datetime.now().astimezone().isoformat()}
+    if not cancelled:
+        final["error_detail"] = message
+        if job.get("action") == "restore":
+            final["error_detail"] += " بازیابی ناتمام بوده است؛ پیش از ادامهٔ کار، سلامت داده‌ها را بررسی کنید."
+    _write_job(job_id, final)
+    if job.get("action", "backup") == "backup":
+        _record_history(job_id, final)
+    _remove_partials(job)
+    try:
+        (_job_dir() / f"{job_id}.json.cancel").unlink(missing_ok=True)
+    except OSError:
+        pass
+    _release_lock(job_id)
+    return final
+
+
+def _refresh_job(job_id):
+    job = _read_job(job_id)
+    if not job or job.get("state") not in _ACTIVE_STATES or _job_alive(job_id, job):
+        return job
+    job = _read_job(job_id)  # ممکن است همین لحظه به‌طور عادی تمام شده باشد
+    if not job or job.get("state") not in _ACTIVE_STATES:
+        return job
+    cancelled = bool(job.get("cancel_requested")) or (_job_dir() / f"{job_id}.json.cancel").exists()
+    return _finish_dead_job(job_id, job, cancelled)
+
+
+def _history_path():
+    return _job_dir() / "backup-history.jsonl"
+
+
+def _record_history(job_id, job, source="manual", destination=""):
+    """ثبت نتیجهٔ نهایی هر بکاپ؛ خطای ثبت تاریخچه نباید خود عملیات را خراب کند."""
+    try:
+        log = _log_tail(_job_dir() / f"{job_id}.log", 200000) if job_id else ""
+        lines = log.splitlines()
+        progress = [line for line in lines if line.startswith("[[PROGRESS]]")]
+        output_lines = [line for line in lines if not line.startswith("[[PROGRESS]]")]
+        now = datetime.now().astimezone()
+        started = _timestamp(job.get("created_at"))
+        state = job.get("state", "failed")
+        entry = {
+            "time": now.isoformat(timespec="seconds"),
+            "started_at": job.get("created_at"),
+            "duration_seconds": max(0, round(now.timestamp() - started)) if started else None,
+            "source": source,
+            "state": state,
+            "mode": job.get("mode"),
+            "destination": job.get("destination") or destination,
+            "output": job.get("output"),
+            "output_size": job.get("output_size"),
+            "message": job.get("message"),
+            "error": "" if state == "completed" else str(job.get("error") or job.get("error_detail") or ""),
+            "details": "" if state == "completed" else "\n".join(progress[-15:] + output_lines[-300:])[-20000:],
+            "return_code": job.get("return_code"),
+            "job_id": job_id,
+            "computer": os.environ.get("COMPUTERNAME", ""),
+            "windows_user": os.environ.get("USERNAME", ""),
+        }
+        with _LOCK_HISTORY:
+            with _history_path().open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        logging.getLogger(__name__).exception("ثبت تاریخچهٔ بکاپ ناموفق بود")
+
+
+def _read_history(limit=300):
+    try:
+        lines = _history_path().read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    except FileNotFoundError:
+        return []
+    entries = []
+    for line in reversed(lines):
+        try:
+            value = json.loads(line.lstrip("\ufeff"))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict):
+            entries.append(value)
+        if len(entries) >= limit:
+            break
+    return entries
+
+
 def _active_backup_status():
     jobs = _job_dir()
-    lock_path = jobs / "active.lock"
-    if lock_path.is_file():
+    try:
+        job_id = (jobs / "active.lock").read_text(encoding="ascii").strip().split("|", 1)[0]
+    except (OSError, ValueError):
+        job_id = ""
+    if job_id:
         try:
-            lock_value = lock_path.read_text(encoding="ascii").strip().split("|", 1)
-            job_id = lock_value[0]
-            owner_alive = False
-            if len(lock_value) > 1:
-                try:
-                    os.kill(int(lock_value[1]), 0)
-                    owner_alive = True
-                except PermissionError:
-                    owner_alive = True
-                except (OSError, ValueError):
-                    owner_alive = False
-            job = _read_job(job_id)
-            if owner_alive and job and job.get("state") in ("queued", "running"):
-                return {"active": True, "id": job_id, "action": job.get("action", "backup"), "percent": job.get("percent", 0), "message": job.get("message", "در حال انجام عملیات")}
+            job = _refresh_job(job_id)
+            if job and job.get("state") in _ACTIVE_STATES:
+                return {"active": True, "id": job_id, "action": job.get("action", "backup"), "percent": job.get("percent", 0), "message": job.get("message", "در حال انجام عملیات"), "cancel_requested": bool(job.get("cancel_requested"))}
         except OSError:
             pass
     automatic_path = jobs / "automatic.json"
     try:
         job = json.loads(automatic_path.read_text(encoding="utf-8"))
         if job.get("state") in ("queued", "running"):
-            updated_at = datetime.fromisoformat(str(job.get("updated_at", "")).replace("Z", "+00:00"))
-            if (datetime.now(updated_at.tzinfo) - updated_at).total_seconds() <= 60 * 60 * 6:
+            updated = _timestamp(job.get("updated_at"))
+            alive = _child_alive(job) if job.get("pid") else (updated is not None and time.time() - updated < 600)
+            if alive:
                 return {"active": True, "id": "automatic", "action": "backup", "percent": job.get("percent", 0), "message": job.get("message", "در حال پشتیبان‌گیری خودکار")}
     except (OSError, ValueError, json.JSONDecodeError):
         pass
@@ -264,25 +447,12 @@ def _start_job(mode, destination, action="backup", archive_path=None, password=N
     with _LOCK:
         if lock_path.exists():
             try:
-                lock_value = lock_path.read_text(encoding="ascii").strip().split("|", 1)
-                active_id = lock_value[0]
-                owner_pid = int(lock_value[1]) if len(lock_value) == 2 else None
-                active = _read_job(active_id)
-                owner_alive = False
-                if owner_pid:
-                    try:
-                        os.kill(owner_pid, 0)
-                        owner_alive = True
-                    except PermissionError:
-                        owner_alive = True
-                    except OSError:
-                        owner_alive = False
-                if active and active.get("state") in ("queued", "running") and owner_alive:
-                    raise RuntimeError("یک عملیات بکاپ/بازیابی دیگر در حال اجراست؛ ابتدا صبر کنید.")
-            except RuntimeError:
-                raise
-            except Exception:
-                pass
+                active_id = lock_path.read_text(encoding="ascii").strip().split("|", 1)[0]
+                active = _refresh_job(active_id)
+            except (OSError, ValueError):
+                active = None
+            if active and active.get("state") in _ACTIVE_STATES:
+                raise RuntimeError("یک عملیات بکاپ/بازیابی دیگر در حال اجراست؛ ابتدا صبر کنید.")
             lock_path.unlink(missing_ok=True)
         job_id = str(uuid.uuid4())
         try:
@@ -292,15 +462,17 @@ def _start_job(mode, destination, action="backup", archive_path=None, password=N
         except FileExistsError as exc:
             raise RuntimeError("یک عملیات بکاپ/بازیابی دیگر در حال شروع است؛ کمی بعد دوباره تلاش کنید.") from exc
         progress_path = jobs / f"{job_id}.json"
-        state = {"id": job_id, "state": "queued", "percent": 0, "message": "در صف اجرا", "mode": mode, "created_at": datetime.now().isoformat(), "action": action}
+        state = {"id": job_id, "state": "queued", "percent": 0, "message": "در صف اجرا", "mode": mode, "created_at": datetime.now().isoformat(), "action": action, "server_pid": os.getpid(), "destination": destination}
         if preview_id:
             state["preview_id"] = preview_id
         if archive_path:
             state["archive_name"] = Path(archive_path).name
+        _RUNNING_JOBS.add(job_id)
         _write_job(job_id, state)
 
     def worker():
         log_path = jobs / f"{job_id}.log"
+        cancel_path = jobs / f"{job_id}.json.cancel"
         try:
             _write_job(job_id, {**state, "state": "running", "percent": 1, "message": "در حال آماده‌سازی"})
             environment = os.environ.copy()
@@ -317,8 +489,8 @@ def _start_job(mode, destination, action="backup", archive_path=None, password=N
                 command = [sys.executable, str(script), "restore", "--project-root", str(root), "--archive", str(archive_path), "--yes", "--progress-file", str(progress_path)]
             with log_path.open("ab") as log:
                 process = subprocess.Popen(command, cwd=str(root), stdout=log, stderr=subprocess.STDOUT, env=environment)
-                cancel_path = jobs / f"{job_id}.json.cancel"
                 started = time.monotonic()
+                cancel_seen = None
                 while process.poll() is None:
                     if time.monotonic() - started > 60 * 60 * 6:
                         process.terminate()
@@ -334,6 +506,17 @@ def _start_job(mode, destination, action="backup", archive_path=None, password=N
                         current["cancel_unavailable"] = True
                         current["message"] = "جایگزینی فایل‌ها آغاز شده؛ برای جلوگیری از ناقص‌ماندن داده‌ها، توقف در این مرحله ایمن نیست."
                         _write_job(job_id, current)
+                    # اگر موتور خودش ظرف چند ثانیه متوقف نشد (اسکن طولانی، فلش کند و ...)، اجباری بسته می‌شود.
+                    if action in ("backup", "preview") and cancel_path.exists():
+                        cancel_seen = cancel_seen or time.monotonic()
+                        if time.monotonic() - cancel_seen > 8:
+                            process.kill()
+                            process.wait(timeout=30)
+                            latest = _read_job(job_id) or current
+                            if latest.get("state") != "completed":
+                                _write_job(job_id, {**latest, "state": "cancelled", "message": "عملیات لغو شد."})
+                                _remove_partials(latest)
+                            break
                     time.sleep(.35)
                 class Result:
                     returncode = process.returncode
@@ -359,10 +542,17 @@ def _start_job(mode, destination, action="backup", archive_path=None, password=N
             _write_job(job_id, {**current, "state": "failed", "percent": 100, "message": "عملیات با خطا متوقف شد.", "error_detail": detail[-6000:], "completed_at": datetime.now().astimezone().isoformat(), "log_path": str(log_path)})
         finally:
             try:
+                cancel_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
                 if lock_path.exists() and lock_path.read_text(encoding="ascii").strip().startswith(job_id + "|"):
                     lock_path.unlink()
             except Exception:
                 pass
+            if action == "backup":
+                _record_history(job_id, _read_job(job_id) or {**state, "state": "failed"})
+            _RUNNING_JOBS.discard(job_id)
             current_job = _read_job(job_id) or {}
             if archive_path and (cleanup_archive or (action == "preview" and current_job.get("state") in ("failed", "cancelled"))):
                 try:
@@ -436,6 +626,21 @@ class SystemBackupConfigView(APIView):
             config["time"] = str(request.data.get("time", old.get("time", "02:00")))
             if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", config["time"]):
                 raise ValueError("ساعت را در قالب 24 ساعته مثل 02:30 وارد کنید.")
+            multiple = request.data.get("multiple_times_enabled", old.get("multiple_times_enabled", False))
+            if not isinstance(multiple, bool):
+                raise ValueError("فعال‌بودن چند نوبت در روز باید true یا false باشد.")
+            multiple = multiple and config["frequency"] == "daily"
+            extra_times = request.data.get("extra_times", old.get("extra_times", [])) if multiple else []
+            if multiple:
+                if not isinstance(extra_times, list) or not 1 <= len(extra_times) <= 11:
+                    raise ValueError("تعداد دفعات بکاپ در روز باید بین ۲ تا ۱۲ باشد.")
+                extra_times = [str(item) for item in extra_times]
+                if not all(re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", item) for item in extra_times):
+                    raise ValueError("ساعت همهٔ نوبت‌های بکاپ را وارد کنید.")
+                if len({config["time"], *extra_times}) != len(extra_times) + 1:
+                    raise ValueError("ساعت نوبت‌های بکاپ نباید تکراری باشد.")
+            config["multiple_times_enabled"] = multiple
+            config["extra_times"] = sorted(extra_times)
             config["weekday"] = int(request.data.get("weekday", old.get("weekday", 0)))
             if not 0 <= config["weekday"] <= 6:
                 raise ValueError("روز هفته معتبر نیست.")
@@ -462,6 +667,10 @@ class SystemBackupStartView(APIView):
         if not _admin(request):
             return Response({"error": "فقط مدیر کل اجازهٔ تهیهٔ بکاپ دارد."}, status=status.HTTP_403_FORBIDDEN)
         config = _load_config()
+
+        def failed_to_start(exc):
+            _record_history("", {"state": "failed", "mode": request.data.get("mode", config.get("mode")), "message": "بکاپ دستی شروع نشد.", "error": str(exc)}, destination=str(request.data.get("destination", config.get("destination")) or ""))
+
         try:
             mode = str(request.data.get("mode", config.get("mode", "quick")))
             if mode not in ("quick", "full"):
@@ -470,8 +679,22 @@ class SystemBackupStartView(APIView):
             job_id = _start_job(mode, destination)
             return Response({"job_id": job_id, "state": "queued"}, status=status.HTTP_202_ACCEPTED)
         except RuntimeError as exc:
+            failed_to_start(exc)
             return Response({"error": str(exc)}, status=status.HTTP_409_CONFLICT)
         except (ValueError, OSError) as exc:
+            failed_to_start(exc)
+            return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+class SystemBackupHistoryView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        if not _admin(request):
+            return Response({"error": "فقط مدیر کل اجازهٔ مشاهدهٔ تاریخچهٔ بکاپ را دارد."}, status=status.HTTP_403_FORBIDDEN)
+        try:
+            return Response({"entries": _read_history(), "file": str(_history_path())})
+        except OSError as exc:
             return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
 
@@ -481,9 +704,11 @@ class SystemBackupJobView(APIView):
     def get(self, request, job_id):
         if not _admin(request):
             return Response({"error": "فقط مدیر کل اجازهٔ مشاهدهٔ وضعیت بکاپ را دارد."}, status=status.HTTP_403_FORBIDDEN)
-        job = _read_job(job_id)
+        job = _refresh_job(job_id) if _read_job(job_id) else None
         if not job:
             return Response({"error": "شناسهٔ عملیات پیدا نشد."}, status=status.HTTP_404_NOT_FOUND)
+        for private_key in ("pid", "server_pid", "partial_paths"):
+            job.pop(private_key, None)
         # مسیر فایل log سرور به کلاینت ارسال نمی‌شود.
         job.pop("log_path", None)
         job.pop("archive_name", None)
@@ -594,5 +819,23 @@ class SystemBackupCancelView(APIView):
             return Response({"error": "این عملیات فعال نیست یا قبلاً پایان یافته است."}, status=status.HTTP_409_CONFLICT)
         if job.get("action") == "restore" and int(job.get("percent", 0) or 0) >= 70:
             return Response({"error": "جایگزینی فایل‌ها آغاز شده و توقف در این مرحله ممکن است داده‌ها را ناقص کند. اجازهٔ توقف داده نشد.", "cancel_unavailable": True}, status=status.HTTP_409_CONFLICT)
+        # عملیات مرده (مثلاً برنامه بسته شده) همین حالا لغو می‌شود؛ کسی نیست که فایل لغو را بخواند.
+        if not _job_alive(job_id, job):
+            _finish_dead_job(job_id, job, cancelled=True)
+            return Response({"requested": True, "message": "عملیات لغو شد."}, status=status.HTTP_202_ACCEPTED)
         (_job_dir() / f"{job_id}.json.cancel").write_text("cancel", encoding="ascii")
-        return Response({"requested": True, "message": "درخواست توقف دریافت شد؛ فایل‌های فعلی حفظ می‌شوند."}, status=status.HTTP_202_ACCEPTED)
+        # پردازهٔ یتیم (Django دوباره اجرا شده) ناظر ندارد؛ بکاپ/اعتبارسنجی آن مستقیم بسته می‌شود.
+        if job_id not in _RUNNING_JOBS and job.get("action") in ("backup", "preview") and _child_alive(job):
+            owner = job.get("server_pid")
+            if not (owner and str(owner) != str(os.getpid()) and _pid_alive(owner, _timestamp(job.get("created_at")))):
+                try:
+                    os.kill(int(job["pid"]), signal.SIGTERM)
+                    time.sleep(0.5)
+                    _finish_dead_job(job_id, job, cancelled=True)
+                    return Response({"requested": True, "message": "عملیات لغو شد."}, status=status.HTTP_202_ACCEPTED)
+                except OSError:
+                    pass
+        job["cancel_requested"] = True
+        job["message"] = "درخواست لغو دریافت شد؛ عملیات در اولین نقطهٔ امن متوقف می‌شود."
+        _write_job(job_id, job)
+        return Response({"requested": True, "message": job["message"]}, status=status.HTTP_202_ACCEPTED)

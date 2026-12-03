@@ -6,6 +6,60 @@ if (-not $config.schedule_enabled) { exit 0 }
 $localLogDir = Join-Path $env:LOCALAPPDATA 'LanguageSchoolBackup'
 New-Item -ItemType Directory -Path $localLogDir -Force | Out-Null
 $localLog = Join-Path $localLogDir 'scheduled-backup.log'
+# آخرین نوبتی که طبق تنظیمات باید بکاپ گرفته می‌شد
+$now = Get-Date
+$slot = $now.Date.Add([timespan]::Parse([string]$config.time))
+if ($config.frequency -eq 'weekly') {
+    $slot = $slot.AddDays(-((([int]$now.DayOfWeek) - ([int]$config.weekday) + 7) % 7))
+    if ($slot -gt $now) { $slot = $slot.AddDays(-7) }
+} else {
+    $times = @([string]$config.time)
+    if ($config.multiple_times_enabled) { $times += @($config.extra_times | Where-Object { $_ }) }
+    # نزدیک‌ترین نوبت گذشته بین همهٔ ساعت‌های روز
+    $slot = $times | ForEach-Object {
+        $candidate = $now.Date.Add([timespan]::Parse([string]$_))
+        if ($candidate -gt $now) { $candidate.AddDays(-1) } else { $candidate }
+    } | Sort-Object | Select-Object -Last 1
+}
+$projectRoot = [string]$config.project_root
+$progressDir = Join-Path (Split-Path $projectRoot -Parent) '.system_backup_jobs'
+New-Item -ItemType Directory -Path $progressDir -Force | Out-Null
+$progressFile = Join-Path $progressDir 'automatic.json'
+$historyFile = Join-Path $progressDir 'backup-history.jsonl'
+$details = New-Object System.Collections.Generic.List[string]
+function Write-History([string]$State, [string]$Message, [string]$ErrorText = '', $Result = $null, $ReturnCode = $null) {
+    try {
+        $mode = if ($config.schedule_mode) { [string]$config.schedule_mode } else { [string]$config.mode }
+        $text = if ($State -eq 'completed') { '' } else { ($details | Select-Object -Last 300) -join "`n" }
+        $entry = [ordered]@{
+            time = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz', [Globalization.CultureInfo]::InvariantCulture)
+            started_at = $now.ToString('s', [Globalization.CultureInfo]::InvariantCulture)
+            duration_seconds = [int]((Get-Date) - $now).TotalSeconds
+            source = 'automatic'; state = $State; mode = $mode
+            destination = [string]$config.destination
+            output = $Result.output; output_size = $Result.output_size
+            message = $Message; error = $ErrorText; details = $text
+            return_code = $ReturnCode; job_id = 'automatic'
+            computer = $env:COMPUTERNAME; windows_user = $env:USERNAME
+        }
+        $json = ($entry | ConvertTo-Json -Compress) + "`n"
+        [System.IO.File]::AppendAllText($historyFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+    } catch { Write-Warning "ثبت تاریخچه ناموفق بود: $_" }
+}
+# هر خطای متوقف‌کننده (فلش جدا، نبود Python و ...) در تاریخچه ثبت می‌شود.
+trap {
+    Write-History 'failed' 'بکاپ خودکار انجام نشد.' ($_ | Out-String)
+    break
+}
+$stateFile = Join-Path $localLogDir 'last-success.txt'
+if (Test-Path -LiteralPath $stateFile -PathType Leaf) {
+    $last = [datetime]::MinValue
+    $text = (Get-Content -LiteralPath $stateFile -Raw).Trim()
+    if ([datetime]::TryParseExact($text, 's', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$last)) {
+        # تاریخ آینده (ساعت اشتباه سیستم) نباید بکاپ‌های بعدی را متوقف کند.
+        if ($last -ge $slot -and $last -le $now) { exit 0 }
+    }
+}
 $destination = [string]$config.destination
 $destinationLog = $null
 if (Test-Path -LiteralPath $destination -PathType Container) { $destinationLog = Join-Path $destination 'scheduled-backup.log' }
@@ -19,10 +73,6 @@ if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) { Write-BackupLog "ERROR
 if (-not $destinationLog) { Write-BackupLog "ERROR: مقصد در دسترس نیست؛ ممکن است فلش جدا شده باشد: $destination"; throw "مسیر مقصد در دسترس نیست: $destination" }
 $selectedMode = if ($config.schedule_mode) { $config.schedule_mode } else { $config.mode }
 $mode = if ($selectedMode -eq 'full') { 'full' } else { 'quick' }
-$projectRoot = [string]$config.project_root
-$progressDir = Join-Path (Split-Path $projectRoot -Parent) '.system_backup_jobs'
-New-Item -ItemType Directory -Path $progressDir -Force | Out-Null
-$progressFile = Join-Path $progressDir 'automatic.json'
 $pythonPath = [string]$config.python_executable
 $pythonExe = $null
 $launcher = $null
@@ -31,12 +81,40 @@ if (-not $pythonExe) { $pythonCommand = Get-Command python -ErrorAction Silently
 if (-not $pythonExe) { $launcher = Get-Command py -ErrorAction SilentlyContinue }
 if (-not $pythonExe -and -not $launcher) { Write-BackupLog 'ERROR: Python 3 پیدا نشد.'; throw 'Python 3 پیدا نشد.' }
 Write-BackupLog "شروع بکاپ زمان‌بندی‌شده ($mode) به مقصد $destination"
-if ($pythonExe) {
-    & $pythonExe $tool backup --project-root $projectRoot --destination $destination --mode $mode --config-path $ConfigPath --progress-file $progressFile 2>&1 | Tee-Object -FilePath $localLog -Append | Tee-Object -FilePath $destinationLog -Append
-} else {
-    & $launcher.Source -3 $tool backup --project-root $projectRoot --destination $destination --mode $mode --config-path $ConfigPath --progress-file $progressFile 2>&1 | Tee-Object -FilePath $localLog -Append | Tee-Object -FilePath $destinationLog -Append
+# اگر اجرای قبلی وسط کار قطع شده (خاموشی سیستم و ...) همین‌جا ثبت می‌شود.
+$previous = $null
+try { $previous = Get-Content -LiteralPath $progressFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json } catch { }
+if ($previous -and $previous.state -eq 'running') {
+    Write-History 'failed' 'بکاپ خودکار قبلی نیمه‌کاره قطع شده بود.' "آخرین مرحله: $($previous.message) ($($previous.percent)%) در $($previous.updated_at)"
+}
+Remove-Item -LiteralPath $progressFile, "$progressFile.cancel" -Force -ErrorAction SilentlyContinue
+$env:PYTHONIOENCODING = 'utf-8'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+$pythonArgs = @($tool, 'backup', '--project-root', $projectRoot, '--destination', $destination, '--mode', $mode, '--config-path', $ConfigPath, '--progress-file', $progressFile)
+if (-not $pythonExe) { $pythonExe = $launcher.Source; $pythonArgs = @('-3') + $pythonArgs }
+# در PowerShell 5.1 هر خروجی stderr با حالت Stop کل اسکریپت را قطع می‌کند.
+$ErrorActionPreference = 'Continue'
+& $pythonExe @pythonArgs 2>&1 | ForEach-Object {
+    $text = "$_"
+    if ($text -like '`[`[PROGRESS`]`]*') { $lastStep = $text }
+    else {
+        $details.Add($text)
+        try { Write-BackupLog $text } catch { }
+    }
 }
 $exitCode = $LASTEXITCODE
-if ($exitCode -eq 0) { Write-BackupLog 'بکاپ زمان‌بندی‌شده با موفقیت تمام شد.' }
+$result = $null
+try { $result = Get-Content -LiteralPath $progressFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json } catch { }
+if ($exitCode -eq 0) { Write-History 'completed' 'بکاپ خودکار با موفقیت کامل شد.' '' $result 0 }
+else {
+    if ($lastStep) { $details.Add("آخرین مرحلهٔ ثبت‌شده: $lastStep") }
+    $failState = if ($result.state -eq 'cancelled') { 'cancelled' } else { 'failed' }
+    $reason = if ($result.error) { [string]$result.error } else { "کد خروج $exitCode" }
+    Write-History $failState 'بکاپ خودکار ناموفق بود.' $reason $result $exitCode
+}
+if ($exitCode -eq 0) {
+    Set-Content -LiteralPath $stateFile -Value ($now.ToString('s', [Globalization.CultureInfo]::InvariantCulture)) -Encoding ASCII
+    Write-BackupLog 'بکاپ زمان‌بندی‌شده با موفقیت تمام شد.'
+}
 else { Write-BackupLog "ERROR: بکاپ ناموفق بود؛ کد خروج $exitCode" }
 exit $exitCode

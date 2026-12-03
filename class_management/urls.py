@@ -1,5 +1,6 @@
 from django.urls import path
 from .dropout_extract import DropoutExtractParseView, DropoutExtractComputeView, DropoutExtractCommitView, DropoutExtractFollowUpView, DropoutExtractListView, DropoutExtractListRefreshPreviewView, DropoutExtractListRefreshConfirmView, DropoutExtractRegisterOptionsView, DropoutExtractRegisterView, DropoutExtractBulkRegisterPreviewView, DropoutExtractBulkRegisterView, DropoutStatsView, DropoutExtractReferenceView
+from .teacher_rating import TeacherRatingView, TeacherRatingHistoryView
 from .room_placement import PhysicalRoomsView, AutoPlaceRoomsView, SeatShortageView
 from .graduation_settings import GraduationLevelSettingView, AccessFormConfigView, AccessFormTemplateView
 from .views import (
@@ -109,6 +110,8 @@ urlpatterns = [
     path('class-management/dropout-extract/bulk-register-preview/', DropoutExtractBulkRegisterPreviewView.as_view(), name='dropout_extract_bulk_register_preview'),
     path('class-management/dropout-extract/bulk-register/', DropoutExtractBulkRegisterView.as_view(), name='dropout_extract_bulk_register'),
     path('class-management/dropout-extract/followups/', DropoutExtractFollowUpView.as_view(), name='dropout_extract_followups'),
+    path('class-management/teacher-ratings/history/', TeacherRatingHistoryView.as_view(), name='teacher_rating_history'),
+    path('class-management/teacher-ratings/', TeacherRatingView.as_view(), name='teacher_ratings'),
     path('class-management/teacher-dropout-ranking/', TeacherDropoutRankingView.as_view(), name='teacher_dropout_ranking'),
     path('class-management/dropout-extract/stats/', DropoutStatsView.as_view(), name='dropout_extract_stats'),
     path('class-management/surveys/', SurveyListView.as_view(), name='class_survey_lists'),

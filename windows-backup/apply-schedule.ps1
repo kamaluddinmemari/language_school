@@ -13,7 +13,7 @@ if (-not $config.schedule_enabled) {
 }
 $runner = Join-Path $PSScriptRoot 'run-scheduled-backup.ps1'
 if (-not (Test-Path -LiteralPath $runner -PathType Leaf)) { throw "run-scheduled-backup.ps1 پیدا نشد: $runner" }
-$arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$runner`" -ConfigPath `"$ConfigPath`""
+$arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runner`" -ConfigPath `"$ConfigPath`""
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arguments
 $time = [datetime]::Today.Add([timespan]::Parse([string]$config.time))
 if ($config.frequency -eq 'weekly') {
@@ -33,6 +33,15 @@ if ($env:USERNAME -eq 'SYSTEM') {
 } else {
     $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
 }
-$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 4)
-Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Language School SQLite/media and optional source backup' -Force | Out-Null
+# نوبت‌های اضافه در همان روز
+$extraTriggers = @()
+if ($config.frequency -eq 'daily' -and $config.multiple_times_enabled) {
+    foreach ($item in @($config.extra_times | Where-Object { $_ })) {
+        $extraTriggers += New-ScheduledTaskTrigger -Daily -At ([datetime]::Today.Add([timespan]::Parse([string]$item)))
+    }
+}
+# اجرای هر ساعت برای جبران نوبت ازدست‌رفته؛ خود اسکریپت تشخیص می‌دهد بکاپ لازم است یا نه.
+$catchUp = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(5)) -RepetitionInterval (New-TimeSpan -Hours 1)
+$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -WakeToRun -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 4)
+Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger (@($trigger) + $extraTriggers + @($catchUp)) -Principal $principal -Settings $settings -Description 'Language School SQLite/media and optional source backup' -Force | Out-Null
 Write-Host "وظیفهٔ بکاپ خودکار ثبت شد: $TaskName"

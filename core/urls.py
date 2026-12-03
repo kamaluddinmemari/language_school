@@ -5,7 +5,7 @@ from django.conf.urls.static import static
 from rest_framework_simplejwt.views import TokenRefreshView
 from accounts.authentication import TrackedTokenObtainPairView
 from leads.views import SelectedWaitingTransferView
-from core.backup_views import SystemBackupConfigView, SystemBackupStartView, SystemBackupJobView, SystemBackupStatusView, SystemBackupRestoreView, SystemBackupRestoreConfirmView, SystemBackupCancelView
+from core.backup_views import SystemBackupConfigView, SystemBackupStartView, SystemBackupJobView, SystemBackupStatusView, SystemBackupRestoreView, SystemBackupRestoreConfirmView, SystemBackupCancelView, SystemBackupHistoryView
 
 urlpatterns = [
     path('admin/', admin.site.urls),
@@ -16,6 +16,7 @@ urlpatterns = [
     path('api/system-backup/jobs/', SystemBackupStartView.as_view(), name='system_backup_start'),
     path('api/system-backup/jobs/<str:job_id>/', SystemBackupJobView.as_view(), name='system_backup_job'),
     path('api/system-backup/jobs/<str:job_id>/cancel/', SystemBackupCancelView.as_view(), name='system_backup_cancel'),
+    path('api/system-backup/history/', SystemBackupHistoryView.as_view(), name='system_backup_history'),
     path('api/system-backup/status/', SystemBackupStatusView.as_view(), name='system_backup_status'),
     path('api/system-backup/restore/', SystemBackupRestoreView.as_view(), name='system_backup_restore'),
     path('api/system-backup/restore/confirm/', SystemBackupRestoreConfirmView.as_view(), name='system_backup_restore_confirm'),

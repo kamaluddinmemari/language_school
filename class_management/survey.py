@@ -1062,6 +1062,242 @@ def _survey_report_filter_options(survey):
     }
 
 
+def _stored_question_text(raw_value):
+    if not isinstance(raw_value, dict):
+        return ''
+    value = raw_value.get('question_text', '')
+    return value.strip() if isinstance(value, str) else ''
+
+
+def _recover_question_text_snapshots(response_items, question_map):
+    """Reuse real snapshots from other saved responses for orphaned question IDs; never guess text."""
+    needed = set()
+    for item in response_items:
+        for raw_question_id, raw_value in (item.answers or {}).items():
+            question_id = str(raw_question_id)
+            current_question = question_map.get(question_id)
+            current_text = getattr(current_question, 'text', current_question)
+            if not current_text and not _stored_question_text(raw_value):
+                needed.add(question_id)
+    if not needed:
+        return {}
+
+    recovered = {}
+
+    def collect(items):
+        for item in items:
+            for raw_question_id, raw_value in (item.answers or {}).items():
+                question_id = str(raw_question_id)
+                if question_id not in needed:
+                    continue
+                text = _stored_question_text(raw_value)
+                if text:
+                    recovered[question_id] = text
+                    needed.discard(question_id)
+            if not needed:
+                return
+
+    # Search this report first, then scan older saved responses only for IDs still missing.
+    collect(response_items)
+    if needed:
+        for item in ClassSurveyResponse.objects.only('answers').order_by('id').iterator(chunk_size=1000):
+            collect([item])
+            if not needed:
+                break
+    return recovered
+
+
+def _normalize_feedback_text(text):
+    return str(text or '').lower().replace('ي', 'ی').replace('ك', 'ک').replace('\u200c', ' ').replace('\u200f', '').strip()
+
+
+def _is_explicitly_negative_feedback(text):
+    """Conservative, auditable rule: only explicit complaint phrases count as negative."""
+    normalized = _normalize_feedback_text(text)
+    if not normalized:
+        return False
+    for harmless_phrase in (
+        'بد نیست', 'بد نبود', 'مشکل نیست', 'مشکلی نیست', 'مشکل ندار', 'مشکلی ندار',
+        'اشکالی ندارد', 'ناراضی نیست', 'تأخیر ندار', 'تاخیر ندار',
+    ):
+        normalized = normalized.replace(harmless_phrase, ' ')
+    cues = (
+        'ناراضی', 'راضی نیست', 'خوب نیست', 'ضعیف', 'نامناسب', 'بی نظم', 'بی توجه',
+        'مشکل', 'اشکال', 'تأخیر', 'تاخیر', 'دیر شروع', 'کم کاری', 'پاسخگو نیست',
+        'پاسخ نمی دهد', 'توضیح نمی دهد', 'پیشرفت ندارم', 'پیشرفت نمی کنم',
+        'یاد نمی گیرم', 'بد است', 'بد بود', 'زیاد تکلیف', 'سنگین است', 'کند است',
+    )
+    return any(cue in normalized for cue in cues)
+
+
+def _improvement_theme(text):
+    value = _normalize_feedback_text(text)
+    if any(word in value for word in ('برخورد', 'رفتار', 'اخلاق', 'احترام', 'ارتباط', 'تعامل')):
+        return 'interaction'
+    if any(word in value for word in ('تدریس', 'توضیح', 'آموزش', 'درس', 'یادگیری', 'یاد نمی گیرم')):
+        return 'teaching'
+    if any(word in value for word in ('تکلیف', 'تمرین', 'گروه', 'پیگیری')):
+        return 'homework'
+    if any(word in value for word in ('کتاب', 'داستان', 'ویدئو', 'ویدیو', 'منابع', 'آکسفورد', 'فایل')):
+        return 'materials'
+    if any(word in value for word in ('اطلاع', 'خبر', 'هماهنگ', 'برنامه', 'زمان')):
+        return 'communication'
+    if any(word in value for word in ('سرعت', 'کند', 'تند', 'عقب', 'سریع')):
+        return 'pacing'
+    if any(word in value for word in ('کلاس', 'روند کلی', 'رضایت')):
+        return 'class'
+    return ''
+
+
+def _feedback_texts(answers):
+    texts = set()
+    for raw_value in (answers or {}).values():
+        answer = raw_value.get('answer') if isinstance(raw_value, dict) else raw_value
+        note = raw_value.get('note', '') if isinstance(raw_value, dict) else ''
+        if isinstance(note, str) and note.strip():
+            texts.add(note.strip())
+        if isinstance(answer, str) and answer.strip().lower() not in ('yes', 'no'):
+            texts.add(answer.strip())
+    return texts
+
+
+def _teacher_impact_summary(survey, request, response_items, question_summary):
+    """Population rates use unique confirmed enrollments; response numerators use visible completed responses."""
+    enrollment_qs = ClassSlotEnrollment.objects.filter(
+        class_slot__term_id=survey.term_id, payment_verified=True,
+    )
+    selected_levels = request.query_params.getlist('level')
+    if selected_levels:
+        level_names = [name for name in selected_levels if name != 'بدون سطح']
+        level_query = Q(class_slot__assigned_level__in=level_names)
+        if 'بدون سطح' in selected_levels:
+            level_query |= Q(class_slot__assigned_level__isnull=True) | Q(class_slot__assigned_level='')
+        enrollment_qs = enrollment_qs.filter(level_query)
+    selected_genders = request.query_params.getlist('gender')
+    if selected_genders:
+        enrollment_qs = enrollment_qs.filter(student__gender__in=selected_genders)
+
+    students_by_teacher = defaultdict(set)
+    all_term_students = set()
+    for student_id, teacher_value in enrollment_qs.values_list('student_id', 'class_slot__teacher_name'):
+        all_term_students.add(student_id)
+        teacher = (teacher_value or '').strip() or 'بدون استاد'
+        students_by_teacher[teacher].add(student_id)
+
+    stats = defaultdict(lambda: {
+        'responded': set(), 'negative_answer_students': set(), 'negative_feedback_students': set(),
+        'negative_answer_events': 0, 'negative_feedback_texts': 0, 'other_feedback_texts': 0,
+        'feedback_themes': set(),
+    })
+    question_map = {str(question.id): question for question in ClassSurveyQuestion.objects.all()}
+    for item in response_items:
+        teacher = (item.class_slot.teacher_name or '').strip() or 'بدون استاد'
+        current = stats[teacher]
+        current['responded'].add(item.student_id)
+        for raw_question_id, raw_value in (item.answers or {}).items():
+            answer = raw_value.get('answer') if isinstance(raw_value, dict) else raw_value
+            question = question_map.get(str(raw_question_id))
+            if question and question.is_feedback:
+                continue
+            if answer == 'no':
+                current['negative_answer_students'].add(item.student_id)
+                current['negative_answer_events'] += 1
+
+        feedback_texts = _feedback_texts(item.answers)
+        negative_texts = {text for text in feedback_texts if _is_explicitly_negative_feedback(text)}
+        current['negative_feedback_texts'] += len(negative_texts)
+        current['other_feedback_texts'] += len(feedback_texts - negative_texts)
+        if negative_texts:
+            current['negative_feedback_students'].add(item.student_id)
+            for text in negative_texts:
+                theme = _improvement_theme(text)
+                if theme:
+                    current['feedback_themes'].add(theme)
+
+    issue_counts = defaultdict(lambda: defaultdict(int))
+    for issue in question_summary or []:
+        count = int(issue.get('no_count') or 0)
+        theme = _improvement_theme(issue.get('question', '')) if count else ''
+        if theme:
+            issue_counts[issue.get('teacher') or 'بدون استاد'][theme] += count
+
+    recommendations_by_theme = {
+        'interaction': 'یه گفت‌وگوی کوتاه و محترمانه با کلاس بگذار؛ بپرس کجاها احساس راحتی یا ارتباط کمتر بوده و جلسهٔ بعد نتیجه را پیگیری کن.',
+        'teaching': 'آخر هر مبحث چند دقیقه جمع‌بندی کن و از دو سه نفر بخواه مثال را با زبان خودشان توضیح بدهند؛ اگر جا نیفتاده، با یک مثال دیگر مرورش کن.',
+        'homework': 'تکلیف را با زمان و حجم ثابت در گروه بگذار و جلسهٔ بعد چند دقیقه برای بررسی و رفع اشکال آن کنار بگذار.',
+        'materials': 'از اول روشن کن هر کتاب یا منبعی کِی استفاده می‌شود؛ اگر منبعی جا افتاده، برنامهٔ جبرانی کوتاه و قابل اجرا بچین.',
+        'communication': 'اطلاعیه‌ها و تغییر برنامه را از یک کانال ثابت و زودتر بفرست تا کسی غافلگیر نشود.',
+        'pacing': 'وسط درس یک توقف کوتاه بگذار و سطح همراهی کلاس را بسنج؛ اگر چند نفر عقب‌اند، سرعت را کم کن و یک مثال دیگر حل کن.',
+        'class': 'از کلاس بخواه یک مورد خوب و یک مورد قابل بهترشدن را مشخص کند؛ بعد جلسهٔ بعد بگو کدام پیشنهاد را اجرا کردی.',
+        'review_feedback': 'نظرهای منفی را موردبه‌مورد بخوان و با یک سؤال روشن از زبان‌آموز مثال بخواه؛ بعد یک تغییر کوچک را امتحان کن و نتیجه‌اش را دوباره بپرس.',
+    }
+    teacher_filter = request.query_params.getlist('teacher')
+    selected_teachers = set(teacher_filter)
+    teacher_names = set(students_by_teacher) | set(stats)
+    if selected_teachers:
+        teacher_names &= selected_teachers
+
+    def percent(numerator, denominator):
+        return round(numerator * 100 / denominator, 1) if denominator else None
+
+    result = []
+    for teacher in sorted(teacher_names, key=lambda value: value.casefold()):
+        population = students_by_teacher.get(teacher, set())
+        current = stats[teacher]
+        respondents = current['responded'] & population
+        negative_answers = current['negative_answer_students'] & population
+        negative_feedback = current['negative_feedback_students'] & population
+        combined = negative_answers | negative_feedback
+        teacher_recommendation_weights = defaultdict(int)
+        for theme, count in issue_counts.get(teacher, {}).items():
+            teacher_recommendation_weights[theme] += count
+        for theme in current['feedback_themes']:
+            teacher_recommendation_weights[theme] += current['negative_feedback_texts'] or 1
+        ordered_themes = sorted(teacher_recommendation_weights, key=lambda theme: (-teacher_recommendation_weights[theme], theme))
+        recommendations = [recommendations_by_theme[theme] for theme in ordered_themes[:2]]
+        if not recommendations:
+            if current['negative_feedback_students']:
+                recommendations = [recommendations_by_theme['review_feedback']]
+            elif negative_answers:
+                recommendations = [recommendations_by_theme['review_feedback']]
+            else:
+                recommendations = ['فعلاً در پاسخ‌های قابل مشاهده نشانهٔ منفی صریحی دیده نمی‌شود؛ همین روند را نگه دار و هر چند جلسه یک بازخورد کوتاه و مشخص بگیر.']
+        evidence_issues = sorted(
+            (issue for issue in (question_summary or []) if issue.get('teacher') == teacher and int(issue.get('no_count') or 0) > 0),
+            key=lambda issue: (-int(issue.get('no_count') or 0), -float(issue.get('no_percent') or 0)),
+        )[:3]
+        evidence_text = '؛ '.join(
+            f"{issue.get('question') or 'سؤال با متن نامشخص'}: {issue.get('no_count', 0)} خیر از {issue.get('count', 0)} پاسخ"
+            for issue in evidence_issues
+        ) or 'پاسخ منفی به سؤال‌های بله/خیر ثبت نشده'
+        evidence_text += f"؛ {current['negative_feedback_texts']} متن با نشانهٔ منفی صریح"
+        result.append({
+            'teacher': teacher,
+            'covered_student_count': len(population),
+            'term_student_count': len(all_term_students),
+            'completed_student_count': len(respondents),
+            'survey_coverage_percent': percent(len(respondents), len(population)),
+            'negative_answer_student_count': len(negative_answers),
+            'negative_answer_respondent_percent': percent(len(current['negative_answer_students'] & respondents), len(respondents)),
+            'negative_answer_teacher_percent': percent(len(negative_answers), len(population)),
+            'negative_answer_term_percent': percent(len(negative_answers & all_term_students), len(all_term_students)),
+            'negative_answer_event_count': current['negative_answer_events'],
+            'negative_feedback_student_count': len(negative_feedback),
+            'negative_feedback_respondent_percent': percent(len(current['negative_feedback_students'] & respondents), len(respondents)),
+            'negative_feedback_teacher_percent': percent(len(negative_feedback), len(population)),
+            'negative_feedback_term_percent': percent(len(negative_feedback & all_term_students), len(all_term_students)),
+            'negative_feedback_text_count': current['negative_feedback_texts'],
+            'other_feedback_text_count': current['other_feedback_texts'],
+            'combined_negative_student_count': len(combined),
+            'combined_teacher_percent': percent(len(combined), len(population)),
+            'combined_term_percent': percent(len(combined & all_term_students), len(all_term_students)),
+            'negative_responses_outside_roster': len(current['negative_answer_students'] - population),
+            'recommendations': recommendations,
+            'recommendation_basis': evidence_text,
+        })
+    return result
+
+
 def _build_survey_report(response_items, term_id=None):
     groups = defaultdict(lambda: {'sum': 0, 'count': 0, 'yes_count': 0, 'no_count': 0, 'teacher': '', 'level': ''})
     teacher_groups = defaultdict(lambda: {
@@ -1079,6 +1315,7 @@ def _build_survey_report(response_items, term_id=None):
     })
     feedback_comments = {}
     question_map = {str(question.id): question for question in ClassSurveyQuestion.objects.all()}
+    historical_question_texts = _recover_question_text_snapshots(response_items, question_map)
     term_class_counts = defaultdict(int)
     if term_id:
         for teacher_value, _slot_id in ClassSlot.objects.filter(term_id=term_id).values_list('teacher_name', 'id'):
@@ -1125,7 +1362,7 @@ def _build_survey_report(response_items, term_id=None):
             note = note_value.strip() if isinstance(note_value, str) else ''
             question_id = str(raw_question_id)
             question = question_map.get(question_id)
-            question_text = (question.text if question else '') or (raw_value.get('question_text', '').strip() if isinstance(raw_value, dict) else '') or f'سؤال {question_id}'
+            question_text = _stored_question_text(raw_value) or (question.text if question else '') or historical_question_texts.get(question_id) or f'متن سؤال در سوابق موجود نیست (شناسهٔ {question_id})'
             # همه فیلدهای توضیح آزاد در گزارش نظرها می‌آیند، نه فقط فیلد ویژه انتقاد/پیشنهاد.
             free_text = answer.strip() if isinstance(answer, str) and answer.strip() not in ('yes', 'no') else ''
             opinions = [note] if note else []
@@ -1134,6 +1371,7 @@ def _build_survey_report(response_items, term_id=None):
             if opinions:
                 feedback_row = feedback_comments.setdefault(item.pk, {
                     'key': str(item.pk), 'teacher': teacher_name,
+                    'respondent_key': respondent_key,
                     'student_name': f'{item.student.first_name} {item.student.last_name}'.strip(),
                     'level': level_name, 'day': slot.get_day_type_display(),
                     'time_slot': slot.time_slot or '', 'class_number': str(slot.number or ''),
@@ -1144,7 +1382,7 @@ def _build_survey_report(response_items, term_id=None):
                 continue
             if answer not in ('yes', 'no'):
                 continue
-            question_text = (question.text if question else '') or (raw_value.get('question_text', '').strip() if isinstance(raw_value, dict) else '') or f'سؤال {question_id}'
+            question_text = _stored_question_text(raw_value) or (question.text if question else '') or historical_question_texts.get(question_id) or f'متن سؤال در سوابق موجود نیست (شناسهٔ {question_id})'
             question_key = (teacher_name, level_name, age_group, question_id)
             question_row = question_groups[question_key]
             question_row.update({
@@ -1290,7 +1528,11 @@ class SurveyReportView(APIView):
         responses, error = _survey_report_responses(request, survey)
         if error:
             return error
-        payload = _build_survey_report(list(responses), term_id=survey.term_id)
+        response_items = list(responses)
+        payload = _build_survey_report(response_items, term_id=survey.term_id)
+        payload['teacher_impact_summary'] = _teacher_impact_summary(
+            survey, request, response_items, payload.get('question_summary', []),
+        )
         payload.update(_survey_report_filter_options(survey))
         return Response(payload)
 
@@ -1568,9 +1810,10 @@ class TeacherSurveyResultsView(APIView):
 
         slots = list(slots_qs.filter(term=term).order_by('day_type', 'time_slot', 'number'))
         question_map = {str(q.id): q.text for q in ClassSurveyQuestion.objects.all()}
-        responses = ClassSurveyResponse.objects.filter(
+        responses = list(ClassSurveyResponse.objects.filter(
             survey_list__term=term, class_slot__in=slots, completed=True,
-        ).order_by('id')
+        ).order_by('id'))
+        historical_question_texts = _recover_question_text_snapshots(responses, question_map)
         by_slot = defaultdict(list)
         for item in responses:
             by_slot[item.class_slot_id].append(item)
@@ -1587,7 +1830,7 @@ class TeacherSurveyResultsView(APIView):
                     qid = str(raw_qid)
                     answer = raw_value.get('answer') if isinstance(raw_value, dict) else raw_value
                     note = str(raw_value.get('note') or '').strip() if isinstance(raw_value, dict) else ''
-                    text = question_map.get(qid) or (raw_value.get('question_text', '').strip() if isinstance(raw_value, dict) else '') or f'سؤال {qid}'
+                    text = _stored_question_text(raw_value) or question_map.get(qid) or historical_question_texts.get(qid) or f'متن سؤال در سوابق موجود نیست (شناسهٔ {qid})'
                     if answer in ('yes', 'no'):
                         questions[qid]['question'] = text
                         questions[qid]['yes_count' if answer == 'yes' else 'no_count'] += 1

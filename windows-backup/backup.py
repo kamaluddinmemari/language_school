@@ -11,6 +11,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+import traceback
 import zipfile
 import getpass
 from datetime import datetime, timezone
@@ -46,10 +47,12 @@ def now_stamp() -> str:
     return datetime.now().astimezone().strftime("%Y%m%d_%H%M%S")
 
 
-def sha256_file(path: Path) -> str:
+def sha256_file(path: Path, cancel_check=None) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            if cancel_check:
+                cancel_check()
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -62,10 +65,14 @@ class Progress:
     def __init__(self, path: Path | None):
         self.path = path
 
+    def check_cancelled(self) -> None:
+        if self.path and Path(str(self.path) + ".cancel").exists():
+            raise BackupCancelled("عملیات به درخواست کاربر لغو شد؛ فایل نهایی ثبت نشده است.")
+
     def report(self, percent: int, message: str, state: str = "running", **extra) -> None:
-        if state not in ("cancelled", "failed", "completed") and self.path and Path(str(self.path) + ".cancel").exists():
-            raise BackupCancelled("عملیات به درخواست کاربر لغو شد؛ مرحلهٔ جایگزینی آغاز نشده بود.")
-        value = {"percent": max(0, min(100, int(percent))), "message": message, "state": state, "updated_at": datetime.now(timezone.utc).isoformat(), **extra}
+        if state not in ("cancelled", "failed", "completed"):
+            self.check_cancelled()
+        value = {"percent": max(0, min(100, int(percent))), "message": message, "state": state, "updated_at": datetime.now(timezone.utc).isoformat(), "pid": os.getpid(), **extra}
         if self.path:
             try:
                 previous = json.loads(self.path.read_text(encoding="utf-8"))
@@ -178,6 +185,24 @@ def write_member(archive: zipfile.ZipFile, source: Path, archive_name: str, star
     return {"path": archive_name, "size": written, "sha256": digest.hexdigest()}, written
 
 
+def verify_zip_crc(archive: zipfile.ZipFile, progress: Progress, start: int, end: int, stage_label: str) -> None:
+    """Read every ZIP member in cancellable chunks; ZipExtFile validates CRC at EOF."""
+    members = [info for info in archive.infolist() if not info.is_dir()]
+    total_bytes = sum(info.file_size for info in members) or 1
+    checked = 0
+    for info in members:
+        with archive.open(info, "r") as source:
+            while True:
+                chunk = source.read(1024 * 1024)
+                if not chunk:
+                    break
+                checked += len(chunk)
+                percent = start + int((end - start) * min(total_bytes, checked) / total_bytes)
+                progress.report(percent, f"{stage_label}: {info.filename}")
+        if info.file_size == 0:
+            progress.report(start + int((end - start) * min(total_bytes, checked) / total_bytes), f"{stage_label}: {info.filename}")
+
+
 def create_backup(project_root: Path, destination: Path, mode: str = "quick", progress_file: Path | None = None, encrypt: bool = False, password: str | None = None) -> Path:
     if mode not in ("quick", "full"):
         raise ValueError("نوع بکاپ باید quick یا full باشد")
@@ -204,7 +229,7 @@ def create_backup(project_root: Path, destination: Path, mode: str = "quick", pr
         temp_output = base_output.with_suffix(base_output.suffix + ".partial")
     temp_encrypted = output.with_suffix(output.suffix + ".partial") if encrypt else None
     progress = Progress(progress_file)
-    progress.report(1, "آماده‌سازی و بررسی مسیرها")
+    progress.report(1, "آماده‌سازی و بررسی مسیرها", partial_paths=[str(item) for item in (temp_output, temp_encrypted) if item])
 
     with tempfile.TemporaryDirectory(prefix="language_school_backup_") as tmp:
         snapshot = Path(tmp) / "db.sqlite3"
@@ -271,31 +296,38 @@ def create_backup(project_root: Path, destination: Path, mode: str = "quick", pr
                 archive.writestr(MANIFEST_NAME, json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
             progress.report(92, "بررسی ZIP و checksumها")
             with zipfile.ZipFile(temp_output, "r") as archive:
-                bad_member = archive.testzip()
-                if bad_member:
-                    raise RuntimeError(f"بررسی ZIP ناموفق بود: {bad_member}")
+                verify_zip_crc(archive, progress, 92, 95, "آزمون سلامت ZIP")
                 check_manifest = json.loads(archive.read(MANIFEST_NAME).decode("utf-8"))
+                hash_total = sum(max(0, int(entry.get("size", 0))) for entry in check_manifest["files"]) or 1
+                hash_checked = 0
                 for entry in check_manifest["files"]:
                     digest = hashlib.sha256()
                     size = 0
                     with archive.open(entry["path"]) as source:
                         for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                            progress.check_cancelled()
                             digest.update(chunk)
                             size += len(chunk)
-                    if size != entry["size"] or digest.hexdigest() != entry["sha256"]:
+                            hash_checked += len(chunk)
+                            percent = 95 + int(4 * min(hash_total, hash_checked) / hash_total)
+                            progress.report(percent, f"تأیید checksum: {entry['path']}")
+                    if size != int(entry["size"]) or digest.hexdigest() != entry["sha256"]:
                         raise RuntimeError(f"بررسی checksum بعد از ساخت ناموفق بود: {entry['path']}")
+            progress.report(99, "اعتبارسنجی کامل شد؛ آمادهٔ ثبت فایل نهایی")
             if encrypt:
                 progress.report(96, "رمزگذاری AES-256-GCM و محافظت از آرشیو")
-                encrypt_file(temp_output, temp_encrypted, password)
+                encrypt_file(temp_output, temp_encrypted, password, cancel_check=progress.check_cancelled)
                 progress.report(98, "آزمون صحت فایل رمزگذاری‌شده")
                 with tempfile.TemporaryDirectory(prefix="language_school_verify_encrypted_") as verify_dir:
                     verified_plain = Path(verify_dir) / "verified.zip"
-                    decrypt_file(temp_encrypted, verified_plain, password)
-                    if sha256_file(temp_output) != sha256_file(verified_plain):
+                    decrypt_file(temp_encrypted, verified_plain, password, cancel_check=progress.check_cancelled)
+                    if sha256_file(temp_output, progress.check_cancelled) != sha256_file(verified_plain, progress.check_cancelled):
                         raise RuntimeError("آزمون صحت پس از رمزگذاری موفق نبود؛ فایل نهایی ثبت نشد.")
+                progress.check_cancelled()
                 os.replace(temp_encrypted, output)
                 temp_output.unlink(missing_ok=True)
             else:
+                progress.check_cancelled()
                 os.replace(temp_output, output)
         except Exception:
             temp_output.unlink(missing_ok=True)
@@ -322,9 +354,7 @@ def safe_archive_path(name: str) -> PurePosixPath:
 def verify_and_stage(archive_path: Path, stage: Path, progress: Progress) -> tuple[Path, Path, Path, dict]:
     progress.report(2, "بررسی ZIP پشتیبان")
     with zipfile.ZipFile(archive_path, "r") as archive:
-        bad_member = archive.testzip()
-        if bad_member:
-            raise RuntimeError(f"ZIP آسیب‌دیده است: {bad_member}")
+        verify_zip_crc(archive, progress, 2, 5, "آزمون سلامت ZIP پشتیبان")
         try:
             manifest = json.loads(archive.read(MANIFEST_NAME).decode("utf-8"))
         except Exception as exc:
@@ -495,7 +525,7 @@ def inspect_backup(archive_path: Path, project_root: Path, progress_file: Path |
             raise RuntimeError("فایل بکاپ رمزگذاری شده است؛ گذرواژهٔ آن را وارد کنید.")
         with tempfile.TemporaryDirectory(prefix="language_school_inspect_decrypt_") as tmp:
             decrypted = Path(tmp) / "backup.zip"
-            decrypt_file(archive_path, decrypted, password)
+            decrypt_file(archive_path, decrypted, password, cancel_check=lambda: Progress(progress_file).check_cancelled())
             return inspect_backup(decrypted, project_root, progress_file, password=None)
 
     root, current_django_root, current_django_relative = resolve_roots(project_root)
@@ -579,7 +609,7 @@ def restore_backup(archive_path: Path, project_root: Path, progress_file: Path |
             password = getpass.getpass("گذرواژهٔ بکاپ رمزگذاری‌شده را وارد کنید: ")
         with tempfile.TemporaryDirectory(prefix="language_school_decrypt_") as tmp:
             decrypted = Path(tmp) / "backup.zip"
-            decrypt_file(archive_path, decrypted, password)
+            decrypt_file(archive_path, decrypted, password, cancel_check=lambda: Progress(progress_file).check_cancelled())
             restore_backup(decrypted, project_root, progress_file, password=None)
         return
     with zipfile.ZipFile(archive_path, "r") as archive:
@@ -721,6 +751,8 @@ def main() -> int:
         cancelled = isinstance(exc, BackupCancelled)
         if getattr(args, "progress_file", None):
             Progress(args.progress_file).report(100, str(exc), state="cancelled" if cancelled else "failed", error=str(exc))
+        if not cancelled:
+            traceback.print_exc()
         print(f"لغو شد: {exc}" if cancelled else f"خطا: {exc}", file=sys.stderr)
         return 2 if cancelled else 1
 

@@ -43,7 +43,7 @@ def is_encrypted(path: Path) -> bool:
         return False
 
 
-def encrypt_file(source: Path, destination: Path, password: str) -> None:
+def encrypt_file(source: Path, destination: Path, password: str, cancel_check=None) -> None:
     if not password:
         raise ValueError("برای ساخت بکاپ رمزگذاری‌شده، گذرواژه لازم است.")
     hashes, Cipher, algorithms, modes, PBKDF2HMAC = _crypto()
@@ -60,6 +60,8 @@ def encrypt_file(source: Path, destination: Path, password: str) -> None:
         with Path(source).open("rb") as inp, destination.open("wb") as out:
             out.write(header)
             for chunk in iter(lambda: inp.read(CHUNK_SIZE), b""):
+                if cancel_check:
+                    cancel_check()
                 out.write(encryptor.update(chunk))
             out.write(encryptor.finalize())
             out.write(encryptor.tag)
@@ -70,7 +72,7 @@ def encrypt_file(source: Path, destination: Path, password: str) -> None:
         raise
 
 
-def decrypt_file(source: Path, destination: Path, password: str) -> None:
+def decrypt_file(source: Path, destination: Path, password: str, cancel_check=None) -> None:
     if not password:
         raise ValueError("برای بازیابی این بکاپ، گذرواژه لازم است.")
     hashes, Cipher, algorithms, modes, PBKDF2HMAC = _crypto()
@@ -104,6 +106,8 @@ def decrypt_file(source: Path, destination: Path, password: str) -> None:
         try:
             with destination.open("wb") as out:
                 while remaining:
+                    if cancel_check:
+                        cancel_check()
                     chunk = inp.read(min(CHUNK_SIZE, remaining))
                     if not chunk:
                         raise ValueError("فایل رمزگذاری‌شده در میانه ناقص است.")

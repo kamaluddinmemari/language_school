@@ -5,6 +5,10 @@
   "schedule_enabled": true,
   "frequency": "daily",
   "time": "17:34",
+  "multiple_times_enabled": true,
+  "extra_times": [
+    "12:34"
+  ],
   "weekday": 0,
   "encryption_enabled": false,
   "encryption_secret_protected": "",
