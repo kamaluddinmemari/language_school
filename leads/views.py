@@ -375,16 +375,14 @@ class UnregisteredStudentListView(generics.ListCreateAPIView):
             if str(self.request.query_params.get('archive') or '').lower() not in ('1', 'true', 'yes'):
                 from .models import reconcile_unregistered_for_term
                 reconcile_unregistered_for_term(term.pk)
-            earlier_terms = Term.objects.filter(
-                Q(year__lt=term.year) | Q(year=term.year, term_number__lt=term.term_number)
-            )
             if str(self.request.query_params.get('archive') or '').lower() in ('1', 'true', 'yes'):
                 qs = qs.filter(term_id=term_id)
             else:
-                qs = qs.filter(
-                    Q(term_id=term_id) |
-                    (Q(term__in=earlier_terms) & ~Q(status=UnregisteredStudent.Status.REGISTERED))
-                )
+                # جدول بالای پیگیری با شروع تاریخی ترم جدید باید کاملاً خالی از
+                # رکوردهای ترم‌های قبل باشد؛ سوابق قبلی فقط از مسیر archive=1
+                # و با انتخاب دقیق همان ترم قابل مشاهده‌اند. جدول پایین انتظار
+                # endpoint مستقل دارد و از این فیلتر تأثیر نمی‌گیرد.
+                qs = qs.filter(term_id=term_id)
         return qs
 
     def create(self, request, *args, **kwargs):
@@ -847,10 +845,10 @@ class NewLeadRegisterOptionsView(APIView):
             lead = NewLead.objects.select_related('term').get(pk=pk)
         except NewLead.DoesNotExist:
             return Response({'error': 'مورد پیدا نشد'}, status=status.HTTP_404_NOT_FOUND)
-        from class_management.models import Term, get_latest_term_for_pre_registration
+        from class_management.models import Term
         term_param = request.query_params.get('term_id')
         term = Term.objects.filter(pk=term_param).first() if str(term_param or '').isdigit() else None
-        term = term or get_latest_term_for_pre_registration() or get_current_term() or lead.term
+        term = term or get_current_term() or lead.term
         term_id = getattr(term, 'pk', None)
         student = _new_lead_student(lead, create=False)
         level, classes = _register_class_options(term_id, student, lead.requested_level, [], lead.gender)
@@ -912,7 +910,7 @@ class NewLeadRegisterView(APIView):
 
 
 def _term_scoped_stats_qs(qs, term_id, resolved_status, archive=False):
-    """آمار هم‌دامنه با لیست: ترم انتخاب‌شده + موارد حل‌نشده‌ی ترم‌های قبل (مثل UnregisteredStudentListView/DebtorListView)."""
+    """آمار جدول بالایی: فعال فقط همان ترم، آرشیو فقط همان ترم انتخابی."""
     if not term_id:
         return qs
     if not str(term_id).isdigit():
@@ -923,8 +921,7 @@ def _term_scoped_stats_qs(qs, term_id, resolved_status, archive=False):
         return qs.none()
     if archive:
         return qs.filter(term_id=term.pk)
-    earlier = Term.objects.filter(Q(year__lt=term.year) | Q(year=term.year, term_number__lt=term.term_number))
-    return qs.filter(Q(term_id=term.pk) | (Q(term__in=earlier) & ~Q(status=resolved_status)))
+    return qs.filter(term_id=term.pk)
 
 
 class UnregisteredStudentStatsView(APIView):
@@ -1161,17 +1158,12 @@ class DebtorListView(generics.ListCreateAPIView):
                 term = Term.objects.get(pk=int(term_id))
             except (Term.DoesNotExist, ValueError, TypeError):
                 return qs.none()
-            previous_term = Term.objects.filter(
-                Q(year__lt=term.year) | Q(year=term.year, term_number__lt=term.term_number)
-            ).order_by('-year', '-term_number').first()
             if str(self.request.query_params.get('archive') or '').lower() in ('1', 'true', 'yes'):
                 qs = qs.filter(term_id=term_id)
             else:
-                qs = qs.filter(
-                    Q(term_id=term_id) |
-                    (Q(term_id=previous_term.pk) & ~Q(status=Debtor.Status.SETTLED)
-                     if previous_term else Q(pk__in=[]))
-                )
+                # بدهکاران ترم‌های قبل در آرشیو باقی می‌مانند و نباید در
+                # فهرست فعال ترم جدید تکرار شوند.
+                qs = qs.filter(term_id=term_id)
         return qs
 
     def create(self, request, *args, **kwargs):
@@ -2081,7 +2073,7 @@ class PersonFinanceStatusView(APIView):
 
 
 class EmployeeFollowupDeadlineView(APIView):
-    """تنظیم موعد و مسئولان هر عنوان پیگیری در یک ترم."""
+    """مدیریت ددلاین‌های دوره‌ای و ددلاین تکی هر نوع پیگیری."""
     permission_classes = [IsAuthenticated]
 
     def _allowed(self, user):
@@ -2097,24 +2089,72 @@ class EmployeeFollowupDeadlineView(APIView):
         duration = max(1, (term.end_date - term.start_date).days + 1)
         return max(1, (duration + 6) // 7)
 
-    def _serialize(self, rule, term, followup_type):
+    def _rule_payload(self, rule, term):
         due = rule.resolved_deadline_at() if rule else None
-        due_jalali = None
-        if due:
+        end_due = rule.resolved_deadline_end_at() if rule else None
+        due_jalali = ''; end_due_jalali = ''
+        if due or end_due:
             import jdatetime
-            due_jalali = jdatetime.datetime.fromgregorian(datetime=timezone.localtime(due)).strftime('%Y/%m/%d - %H:%M')
+            if due:
+                due_jalali = jdatetime.datetime.fromgregorian(datetime=timezone.localtime(due)).strftime('%Y/%m/%d - %H:%M')
+            if end_due:
+                end_due_jalali = jdatetime.datetime.fromgregorian(datetime=timezone.localtime(end_due)).strftime('%Y/%m/%d - %H:%M')
         return {
-            'term_id': term.pk, 'term_title': term.title, 'followup_type': followup_type,
+            'term_id': term.pk, 'term_title': term.title,
             'enabled': bool(rule.enabled) if rule else False,
+            'is_recurring': bool(rule.is_recurring) if rule else False,
+            'alert_enabled': bool(rule.alert_enabled) if rule else True,
+            'alert_days_before': int(rule.alert_days_before) if rule else 2,
+            'alert_title': rule.alert_title if rule else '',
+            'alert_body': rule.alert_body if rule else '',
+            'alert_is_starred': bool(rule.alert_is_starred) if rule else True,
+            'alert_is_information': bool(rule.alert_is_information) if rule else True,
+            'alert_show_body_with_title': bool(rule.alert_show_body_with_title) if rule else True,
             'mode': rule.mode if rule else 'date',
             'deadline_date': rule.deadline_date.isoformat() if rule and rule.deadline_date else '',
             'deadline_time': str(rule.deadline_time)[:5] if rule and rule.deadline_time else '23:59',
+            'deadline_end_date': rule.deadline_end_date.isoformat() if rule and rule.deadline_end_date else (rule.deadline_date.isoformat() if rule and rule.deadline_date else ''),
+            'deadline_end_time': str(rule.deadline_end_time)[:5] if rule and rule.deadline_end_time else (str(rule.deadline_time)[:5] if rule and rule.deadline_time else '23:59'),
             'deadline_week': rule.deadline_week if rule and rule.deadline_week else 1,
-            'week_count': self._week_count(term),
-            'due_at': due.isoformat() if due else '', 'due_at_jalali': due_jalali or '',
-            'is_overdue': bool(due and due <= timezone.now()),
+            'deadline_end_week': rule.deadline_end_week if rule and rule.deadline_end_week else (rule.deadline_week if rule and rule.deadline_week else 1),
+            'deadline_session_number': rule.deadline_session_number if rule and rule.deadline_session_number else 1,
+            'deadline_end_session_number': rule.deadline_end_session_number if rule and rule.deadline_end_session_number else (rule.deadline_session_number if rule and rule.deadline_session_number else 1),
+            'reference_slot_id': rule.reference_slot_id if rule else None,
+            'session_count': 15, 'week_count': self._week_count(term),
+            'due_at': due.isoformat() if due else '', 'due_at_jalali': due_jalali,
+            'end_at': end_due.isoformat() if end_due else '', 'end_at_jalali': end_due_jalali,
+            'is_overdue': bool(end_due and end_due <= timezone.now()),
             'assigned_employee_ids': list(rule.assigned_employees.order_by('first_name', 'last_name').values_list('id', flat=True)) if rule else [],
         }
+
+    def _future_term_deadlines(self, rule, term):
+        if not rule or not rule.enabled or not rule.is_recurring:
+            return []
+        from class_management.models import Term
+        import copy
+        result = []
+        future_terms = Term.objects.filter(start_date__gt=term.start_date).order_by('start_date', 'id')[:12]
+        for future in future_terms:
+            preview = copy.copy(rule)
+            preview.term = future
+            if preview.mode == preview.Mode.TERM_SESSION:
+                preview.reference_slot = future.class_slots.order_by('id').first()
+            due = preview.resolved_deadline_at()
+            end_due = preview.resolved_deadline_end_at()
+            if due:
+                import jdatetime
+                result.append({'term_id': future.pk, 'term_title': future.title, 'due_at': due.isoformat(), 'due_at_jalali': jdatetime.datetime.fromgregorian(datetime=timezone.localtime(due)).strftime('%Y/%m/%d - %H:%M'), 'end_at': end_due.isoformat() if end_due else '', 'end_at_jalali': jdatetime.datetime.fromgregorian(datetime=timezone.localtime(end_due)).strftime('%Y/%m/%d - %H:%M') if end_due else ''})
+        return result
+
+    def _serialize(self, selected, term, followup_type, recurring=None, one_off=None):
+        payload = self._rule_payload(selected, term)
+        payload.update({
+            'followup_type': followup_type,
+            'recurring_rule': self._rule_payload(recurring, term),
+            'one_off_rule': self._rule_payload(one_off, term),
+            'future_term_deadlines': self._future_term_deadlines(recurring, term),
+        })
+        return payload
 
     def get(self, request):
         if not self._allowed(request.user):
@@ -2124,16 +2164,17 @@ class EmployeeFollowupDeadlineView(APIView):
         term = Term.objects.filter(pk=request.query_params.get('term_id')).first()
         if not term:
             return Response({'error': 'ترم انتخاب‌شده پیدا نشد'}, status=status.HTTP_404_NOT_FOUND)
-        rules = {rule.followup_type: rule for rule in EmployeeFollowupDeadlineRule.objects.filter(term=term)}
+        rules = {(rule.followup_type, rule.is_recurring): rule for rule in EmployeeFollowupDeadlineRule.objects.filter(term=term)}
         followup_type = request.query_params.get('followup_type')
-        if followup_type:
-            if followup_type not in self._types():
-                return Response({'error': 'نوع پیگیری نامعتبر است'}, status=status.HTTP_400_BAD_REQUEST)
-            return Response(self._serialize(rules.get(followup_type), term, followup_type))
-        return Response({
-            'term_id': term.pk, 'term_title': term.title,
-            'items': {kind: self._serialize(rules.get(kind), term, kind) for kind in self._types()},
-        })
+        if followup_type and followup_type not in self._types():
+            return Response({'error': 'نوع پیگیری نامعتبر است'}, status=status.HTTP_400_BAD_REQUEST)
+        types = [followup_type] if followup_type else self._types()
+        items = {}
+        for kind in types:
+            recurring = rules.get((kind, True))
+            one_off = rules.get((kind, False))
+            items[kind] = self._serialize(one_off or recurring, term, kind, recurring, one_off)
+        return Response(items[kind] if followup_type else {'term_id': term.pk, 'term_title': term.title, 'items': items})
 
     def post(self, request):
         if not self._allowed(request.user):
@@ -2146,8 +2187,9 @@ class EmployeeFollowupDeadlineView(APIView):
         followup_type = str(request.data.get('followup_type') or '')
         if followup_type not in self._types():
             return Response({'error': 'نوع پیگیری را مشخص کنید'}, status=status.HTTP_400_BAD_REQUEST)
+        is_recurring = str(request.data.get('is_recurring', '')).lower() in ('1', 'true', 'yes', 'on')
         assigned_employee_ids = None
-        if followup_type == EmployeeFollowupDeadlineRule.FollowupType.GRADUATE_INFORMATION and 'assigned_employee_ids' in request.data:
+        if followup_type in (EmployeeFollowupDeadlineRule.FollowupType.GRADUATE_INFORMATION, EmployeeFollowupDeadlineRule.FollowupType.LIBRARY) and 'assigned_employee_ids' in request.data:
             raw_employee_ids = request.data.get('assigned_employee_ids')
             if not isinstance(raw_employee_ids, list):
                 return Response({'error': 'فهرست کارمندان مسئول نامعتبر است'}, status=status.HTTP_400_BAD_REQUEST)
@@ -2156,48 +2198,71 @@ class EmployeeFollowupDeadlineView(APIView):
             except (TypeError, ValueError):
                 return Response({'error': 'شناسهٔ یکی از کارمندان نامعتبر است'}, status=status.HTTP_400_BAD_REQUEST)
             from accounts.models import User
-            valid_ids = set(User.objects.filter(
-                id__in=assigned_employee_ids, role__in=('admin', 'office', 'employee'), is_active=True,
-            ).values_list('id', flat=True))
+            valid_ids = set(User.objects.filter(id__in=assigned_employee_ids, role__in=('admin', 'office', 'employee'), is_active=True).values_list('id', flat=True))
             if valid_ids != set(assigned_employee_ids):
                 return Response({'error': 'یکی از کارمندان انتخاب‌شده فعال یا مجاز نیست'}, status=status.HTTP_400_BAD_REQUEST)
         enabled = str(request.data.get('enabled', '')).lower() in ('1', 'true', 'yes', 'on')
+        if followup_type == EmployeeFollowupDeadlineRule.FollowupType.LIBRARY and enabled and not assigned_employee_ids:
+            return Response({'error': 'برای فعال‌کردن پیگیری کتابخانه، حداقل یک کارمند مسئول انتخاب کنید'}, status=status.HTTP_400_BAD_REQUEST)
+        alert_enabled = str(request.data.get('alert_enabled', 'true')).lower() in ('1', 'true', 'yes', 'on')
+        try:
+            alert_days_before = int(request.data.get('alert_days_before', 2))
+        except (TypeError, ValueError):
+            alert_days_before = 2
+        if alert_days_before < 0 or alert_days_before > 365:
+            return Response({'error': 'تعداد روزهای هشدار باید بین ۰ تا ۳۶۵ باشد'}, status=status.HTTP_400_BAD_REQUEST)
+        alert_title = str(request.data.get('alert_title') or '')[:180]
+        alert_body = str(request.data.get('alert_body') or '')
+        alert_is_starred = str(request.data.get('alert_is_starred', 'true')).lower() in ('1', 'true', 'yes', 'on')
+        alert_is_information = str(request.data.get('alert_is_information', 'true')).lower() in ('1', 'true', 'yes', 'on')
+        alert_show_body_with_title = str(request.data.get('alert_show_body_with_title', 'true')).lower() in ('1', 'true', 'yes', 'on')
         mode = str(request.data.get('mode') or EmployeeFollowupDeadlineRule.Mode.DATE)
-        if mode not in (EmployeeFollowupDeadlineRule.Mode.DATE, EmployeeFollowupDeadlineRule.Mode.TERM_WEEK):
+        if mode not in (EmployeeFollowupDeadlineRule.Mode.DATE, EmployeeFollowupDeadlineRule.Mode.TERM_WEEK, EmployeeFollowupDeadlineRule.Mode.TERM_SESSION):
             return Response({'error': 'مبنای ددلاین نامعتبر است'}, status=status.HTTP_400_BAD_REQUEST)
-        week_count = self._week_count(term)
-        due_date = None
-        due_time = None
-        due_week = None
+        week_count = self._week_count(term); due_date = due_time = due_week = due_session = reference_slot = None
+        due_end_date = due_end_time = due_end_week = due_end_session = None
         if enabled and mode == EmployeeFollowupDeadlineRule.Mode.DATE:
             from django.utils.dateparse import parse_date, parse_time
-            due_date = parse_date(str(request.data.get('deadline_date') or ''))
-            due_time = parse_time(str(request.data.get('deadline_time') or '23:59'))
-            if not due_date or not due_time:
-                return Response({'error': 'تاریخ و ساعت ددلاین را کامل وارد کنید'}, status=status.HTTP_400_BAD_REQUEST)
+            due_date = parse_date(str(request.data.get('deadline_date') or '')); due_time = parse_time(str(request.data.get('deadline_time') or '23:59'))
+            due_end_date = parse_date(str(request.data.get('deadline_end_date') or request.data.get('deadline_date') or '')); due_end_time = parse_time(str(request.data.get('deadline_end_time') or request.data.get('deadline_time') or '23:59'))
+            if not due_date or not due_time or not due_end_date or not due_end_time:
+                return Response({'error': 'تاریخ و ساعت شروع و پایان ددلاین را کامل وارد کنید'}, status=status.HTTP_400_BAD_REQUEST)
+            if due_end_date < due_date or (due_end_date == due_date and due_end_time < due_time):
+                return Response({'error': 'پایان ددلاین باید بعد از شروع ددلاین باشد'}, status=status.HTTP_400_BAD_REQUEST)
+        elif enabled and mode == EmployeeFollowupDeadlineRule.Mode.TERM_WEEK:
+            try: due_week = int(request.data.get('deadline_week')); due_end_week = int(request.data.get('deadline_end_week') or due_week)
+            except (TypeError, ValueError): due_week = due_end_week = 0
+            if due_week < 1 or due_week > week_count or due_end_week < due_week or due_end_week > week_count:
+                return Response({'error': f'هفتهٔ شروع و پایان باید بین ۱ تا {week_count} و پایان بعد از شروع باشد'}, status=status.HTTP_400_BAD_REQUEST)
+            from datetime import time
+            due_time = due_end_time = time(23, 59)
         elif enabled:
-            try:
-                due_week = int(request.data.get('deadline_week'))
-            except (TypeError, ValueError):
-                due_week = 0
-            if due_week < 1 or due_week > week_count:
-                return Response({'error': f'شماره هفته باید بین ۱ تا {week_count} باشد'}, status=status.HTTP_400_BAD_REQUEST)
+            try: due_session = int(request.data.get('deadline_session_number')); due_end_session = int(request.data.get('deadline_end_session_number') or due_session)
+            except (TypeError, ValueError): due_session = due_end_session = 0
+            if due_session < 1 or due_session > 15 or due_end_session < 1 or due_end_session > 15:
+                return Response({'error': 'جلسهٔ شروع و پایان باید بین ۱ تا ۱۵ باشد'}, status=status.HTTP_400_BAD_REQUEST)
+            from class_management.models import ClassSlot
+            reference_slot = ClassSlot.objects.filter(pk=request.data.get('reference_slot_id'), term=term).first() if request.data.get('reference_slot_id') else term.class_slots.order_by('id').first()
+            if not reference_slot:
+                return Response({'error': 'برای محاسبه ددلاین جلسه‌ای، حداقل یک کلاس متصل به این ترم لازم است'}, status=status.HTTP_400_BAD_REQUEST)
             from datetime import time
             due_time = time(23, 59)
-        rule, _ = EmployeeFollowupDeadlineRule.objects.get_or_create(term=term, followup_type=followup_type)
-        rule.enabled = enabled
-        rule.mode = mode
-        rule.deadline_date = due_date
-        if due_time is None:
-            from datetime import time
-            due_time = time(23, 59)
-        rule.deadline_time = due_time
-        rule.deadline_week = due_week
-        rule.updated_by = request.user
+        rule, _ = EmployeeFollowupDeadlineRule.objects.get_or_create(term=term, followup_type=followup_type, is_recurring=is_recurring)
+        rule.enabled = enabled; rule.is_recurring = is_recurring; rule.alert_enabled = alert_enabled; rule.alert_days_before = alert_days_before
+        rule.alert_title = alert_title; rule.alert_body = alert_body; rule.alert_is_starred = alert_is_starred
+        rule.alert_is_information = alert_is_information; rule.alert_show_body_with_title = alert_show_body_with_title
+        rule.mode = mode; rule.deadline_date = due_date
+        from datetime import time
+        rule.deadline_time = due_time or time(23, 59); rule.deadline_end_time = due_end_time or rule.deadline_time
+        rule.deadline_date = due_date; rule.deadline_end_date = due_end_date or due_date
+        rule.deadline_week = due_week; rule.deadline_end_week = due_end_week or due_week
+        rule.deadline_session_number = due_session; rule.deadline_end_session_number = due_end_session or due_session
+        rule.reference_slot = reference_slot; rule.updated_by = request.user
         rule.save()
-        if assigned_employee_ids is not None:
-            rule.assigned_employees.set(assigned_employee_ids)
-        return Response(self._serialize(rule, term, followup_type))
+        if assigned_employee_ids is not None: rule.assigned_employees.set(assigned_employee_ids)
+        recurring = EmployeeFollowupDeadlineRule.objects.filter(term=term, followup_type=followup_type, is_recurring=True).first()
+        one_off = EmployeeFollowupDeadlineRule.objects.filter(term=term, followup_type=followup_type, is_recurring=False).first()
+        return Response(self._serialize(one_off or recurring, term, followup_type, recurring, one_off))
 
 
 class EmployeeFollowupProgressView(APIView):
@@ -2378,7 +2443,17 @@ class EmployeeFollowupTermListView(APIView):
         if not (can_edit_menu(request.user, 'followups') or can_edit_menu(request.user, 'new-leads')):
             return Response({'error': 'دسترسی ندارید'}, status=status.HTTP_403_FORBIDDEN)
         from class_management.models import Term, get_current_term
+        from django.utils import timezone
         current = get_current_term()
+        today = timezone.localdate()
+        ordered = Term.objects.filter(start_date__isnull=False).order_by('start_date', 'id')
+        # فهرست ترم جاری تا سه روز مانده به شروع ترم بعد فعال می‌ماند؛ در همان روز
+        # (شامل مرز) ترم بعد اصلی می‌شود و ترم قبلی به آرشیو منتقل می‌شود.
+        next_term = ordered.filter(start_date__gt=today).first()
+        if next_term and (next_term.start_date - today).days <= 3:
+            followup_main = next_term
+        else:
+            followup_main = ordered.filter(start_date__lte=today).order_by('-start_date', '-id').first() or ordered.first()
         return Response([
             {
                 'id': term.id, 'year': term.year, 'term_number': term.term_number,
@@ -2387,6 +2462,7 @@ class EmployeeFollowupTermListView(APIView):
                 'start_date_jalali': term.start_date_jalali,
                 'end_date_jalali': term.end_date_jalali,
                 'is_current': bool(current and term.id == current.id),
+                'is_followup_main': bool(followup_main and term.id == followup_main.id),
             }
             for term in Term.objects.all().order_by('-start_date', '-id')
         ])

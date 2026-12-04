@@ -1,5 +1,6 @@
 """رتبه‌بندی زندهٔ استادان؛ در هر درخواست از داده‌های روز محاسبه می‌شود و چیزی ذخیره نمی‌کند."""
 import logging
+from collections import defaultdict
 from types import SimpleNamespace
 
 from django.db.models import Q
@@ -13,6 +14,8 @@ from accounts.models import User
 from .models import ClassSlot, ClassSlotEnrollment, ClassSurveyQuestion, ClassSurveyResponse, Term
 from .survey import _is_explicitly_negative_feedback
 from .teacher_rating_logic import classify_text, empty_counts, normalize_name, score_teachers
+from teacher_priority.models import TeacherPriorityConfig
+from teacher_priority.scoring import TermFacts, compute_term_score
 from .views import TeacherDropoutRankingView
 
 
@@ -90,14 +93,102 @@ def compute_ratings(term, names):
     workload = {teacher_id: {'students': len(students[teacher_id]), 'classes': len(classes[teacher_id])} for teacher_id in students}
 
     results = score_teachers(counts, workload)
+
+    # برنامهٔ واقعیِ کلاس‌های ترم هم در امتیاز لحاظ شود: حجم کلاس/شیفت، پوشش زوج و فرد،
+    # و کلاس‌های یک‌روزدرهفته. از همان روبریک تنظیم‌پذیر اولویت استادان استفاده می‌کنیم.
+    schedule_by_teacher = defaultdict(list)
+    if term:
+        slots = ClassSlot.objects.filter(term=term).exclude(teacher_name='').values_list(
+            'teacher_name', 'day_type', 'time_slot', 'schedule_kind',
+        )
+        for teacher_name, day_type, time_slot, schedule_kind in slots:
+            for teacher_id in targets(teacher_name):
+                schedule_by_teacher[teacher_id].append({
+                    'day_type': day_type, 'time_slot': time_slot or '', 'schedule_kind': schedule_kind or '',
+                })
+    schedule_config = TeacherPriorityConfig.get().scoring_config()
     for row in results:
-        row['name'] = names[row['id']]
+        teacher_id = row['id']
+        row['name'] = names[teacher_id]
+        survey_score = row['score']
+        survey_parts = [dict(part) for part in row['parts']]
+        scheduled_slots = schedule_by_teacher.get(teacher_id, [])
+        day_types = [slot['day_type'] for slot in scheduled_slots]
+        schedule_facts = TermFacts(
+            day_types=day_types,
+            student_count=len(students.get(teacher_id, set())),
+            absence_count=0,
+        )
+        schedule_result = compute_term_score(schedule_facts, schedule_config) if scheduled_slots else None
+        schedule_score = schedule_result['score'] if schedule_result else None
+        time_shift_keys = {
+            (slot['day_type'], slot['time_slot'], slot['schedule_kind']) for slot in scheduled_slots
+        }
+        time_schedule = {
+            'class_count': len(scheduled_slots),
+            'time_shift_count': len(time_shift_keys),
+            'student_count': len(students.get(teacher_id, set())),
+            'even_class_count': day_types.count('even'),
+            'odd_class_count': day_types.count('odd'),
+            'one_day_class_count': sum(1 for value in day_types if value in (
+                'thursday_morning', 'thursday_evening', 'friday', 'friday_morning', 'friday_evening',
+            )),
+            'two_day_class_count': day_types.count('two_day'),
+            'rotating_class_count': day_types.count('rotating'),
+            'unique_time_slots': len({slot['time_slot'] for slot in scheduled_slots if slot['time_slot']}),
+        }
+
+        # ترکیب امتیاز: در صورت وجود هر دو منبع، ۸۰٪ بازخورد/ماندگاری و ۲۰٪ برنامهٔ تایم‌شیفت.
+        # اگر یکی از منابع برای این استاد هنوز داده ندارد، امتیاز منبع موجود به‌تنهایی نمایش داده می‌شود.
+        if survey_score is not None and schedule_score is not None:
+            row['score'] = round(survey_score * 0.8 + schedule_score * 0.2, 1)
+            row['parts'] = [
+                {**part,
+                 'points': round(part['points'] * 0.8, 1) if part.get('points') is not None else None,
+                 'max': round(part['max'] * 0.8, 1) if part.get('max') is not None else None}
+                for part in row['parts']
+            ]
+            row['parts'].extend({
+                'key': f"schedule_{criterion['key']}",
+                'label': f"برنامهٔ تایم‌شیفت — {criterion['label']}",
+                'points': round(criterion['points'] * 0.2, 1),
+                'max': round(criterion['max'] * 0.2, 1),
+                'detail': criterion['detail'],
+                'schedule_detail': True,
+            } for criterion in schedule_result['criteria'][:4])
+            row['score_basis'] = 'ترکیبی: ۸۰٪ نظرسنجی/ماندگاری + ۲۰٪ برنامهٔ تایم‌شیفت'
+        elif schedule_score is not None:
+            row['score'] = schedule_score
+            row['parts'] = [{
+                'key': f"schedule_{criterion['key']}",
+                'label': f"برنامهٔ تایم‌شیفت — {criterion['label']}",
+                'points': criterion['points'], 'max': criterion['max'],
+                'detail': criterion['detail'], 'schedule_detail': True,
+            } for criterion in schedule_result['criteria'][:4]]
+            row['score_basis'] = 'فقط برنامهٔ تایم‌شیفت؛ دادهٔ نظرسنجی کافی نیست'
+            row['low_data'] = True
+        else:
+            row['score_basis'] = 'فقط نظرسنجی/ماندگاری؛ برنامهٔ کلاسی برای این ترم ثبت نشده'
+        row['survey_score'] = survey_score
+        row['survey_parts'] = survey_parts
+        row['schedule_score'] = schedule_score
+        row['time_schedule'] = time_schedule
+
+    results.sort(key=lambda row: (row['score'] is None, -(row['score'] or 0), str(row['id'])))
+    rank, previous_score = 0, None
+    for position, row in enumerate(results, 1):
+        if row['score'] is None:
+            row['rank'] = None
+            continue
+        if row['score'] != previous_score:
+            rank, previous_score = position, row['score']
+        row['rank'] = rank
     return results, previous, note, sorted(unmatched)
 
 
 def _teacher_names():
     return {t.id: f'{t.first_name} {t.last_name}'.strip() or t.username
-            for t in User.objects.filter(role__in=User.TEACHER_LIKE_ROLES)}
+            for t in User.objects.filter(role__in=User.TEACHER_LIKE_ROLES, is_teaching_active=True)}
 
 
 class TeacherRatingView(APIView):
@@ -130,9 +221,31 @@ class TeacherRatingHistoryView(APIView):
         history = []
         for term in terms:
             results = compute_ratings(term, names)[0]
+            scores = {}
+            for row in results:
+                if row['score'] is None:
+                    continue
+                survey_scale = 0.8 if row.get('survey_score') is not None and row.get('schedule_score') is not None else 1
+                details = [{
+                    'key': part.get('key'),
+                    'label': part.get('label'),
+                    'positive': part.get('positive'),
+                    'negative': part.get('negative'),
+                    'percent': part.get('percent'),
+                    'detail': part.get('detail'),
+                    'points': round(part['points'] * survey_scale, 1) if part.get('points') is not None else None,
+                    'max': round(part['max'] * survey_scale, 1) if part.get('max') is not None else None,
+                } for part in row.get('survey_parts', [])]
+                details.extend({
+                    'key': part.get('key'), 'label': part.get('label'),
+                    'points': part.get('points'), 'max': part.get('max'), 'detail': part.get('detail'),
+                } for part in row.get('parts', []) if part.get('schedule_detail'))
+                score_data = {key: row[key] for key in ('score', 'rank', 'classes', 'students')}
+                score_data['details'] = details
+                score_data['score_basis'] = row.get('score_basis')
+                scores[str(row['id'])] = score_data
             history.append({
                 'id': term.id, 'title': term.title, 'year': term.year,
-                'scores': {str(row['id']): {key: row[key] for key in ('score', 'rank', 'classes', 'students')}
-                           for row in results if row['score'] is not None},
+                'scores': scores,
             })
         return Response({'terms': history, 'teachers': [{'id': key, 'name': value} for key, value in sorted(names.items(), key=lambda item: item[1])]})

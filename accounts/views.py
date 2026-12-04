@@ -135,7 +135,11 @@ class TeacherListCreateView(generics.ListCreateAPIView):
         # منوی «مدیریت استادها» قابل استفاده باشد.
         if self.request.user.role not in ('admin', 'evaluator'):
             return User.objects.none()
-        return User.objects.filter(role__in=User.TEACHER_LIKE_ROLES).order_by('first_name', 'last_name')
+        teachers = User.objects.filter(role__in=User.TEACHER_LIKE_ROLES)
+        # فهرست‌های انتخابی فقط استادان فعال را نشان دهند؛ مدیریت با پارامتر جداگانه همه را می‌بیند.
+        if self.request.query_params.get('include_inactive') != '1':
+            teachers = teachers.filter(is_teaching_active=True)
+        return teachers.order_by('first_name', 'last_name')
 
     def create(self, request, *args, **kwargs):
         if not can_edit_menu(request.user, 'teachers'):
@@ -166,6 +170,24 @@ class TeacherDetailView(generics.RetrieveUpdateDestroyAPIView):
         if denied:
             return denied
         return super().destroy(request, *args, **kwargs)
+
+
+class TeacherActivationView(APIView):
+    """فعال/غیرفعال‌سازی موقت امکان انتخاب استاد در کلاسبندی ترم‌ها."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        if not can_edit_menu(request.user, 'teachers'):
+            return Response({'error': 'فقط مدیر دسترسی دارد'}, status=status.HTTP_403_FORBIDDEN)
+        value = request.data.get('is_teaching_active')
+        if not isinstance(value, bool):
+            return Response({'error': 'is_teaching_active باید true یا false باشد'}, status=status.HTTP_400_BAD_REQUEST)
+        teacher = User.objects.filter(pk=pk, role__in=User.TEACHER_LIKE_ROLES).first()
+        if teacher is None:
+            return Response({'error': 'استاد پیدا نشد'}, status=status.HTTP_404_NOT_FOUND)
+        teacher.is_teaching_active = value
+        teacher.save(update_fields=['is_teaching_active'])
+        return Response({'id': teacher.id, 'is_teaching_active': teacher.is_teaching_active})
 
 
 class OfficeStaffListCreateView(generics.ListCreateAPIView):

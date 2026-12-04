@@ -48,6 +48,7 @@ class User(AbstractUser):
     username = models.CharField(max_length=150, unique=True, validators=[username_validator])
 
     role = models.CharField(max_length=10, choices=Role.choices, default=Role.STUDENT)
+    is_teaching_active = models.BooleanField(default=True, help_text='غیرفعال‌سازی موقت استاد برای جلوگیری از پیشنهاد در کلاسبندی ترم‌ها؛ وضعیت ورود حساب را تغییر نمی‌دهد')
     first_name = models.CharField(max_length=150, validators=[persian_only_validator])
     last_name = models.CharField(max_length=150, validators=[persian_only_validator])
     father_name = models.CharField(max_length=150, blank=True, validators=[persian_only_validator])

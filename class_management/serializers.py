@@ -1,5 +1,6 @@
 from rest_framework import serializers
 from .models import ClassSlot, ClassSlotEnrollment, TuitionSetting, DiscountedPerson, LevelRenewalApproval, Term, TermHoliday, OnlineCourse, OnlineCourseEnrollment, PaymentSettings, ClassAttendance, OnlineCourseActionRequest
+from level_tests.models import LevelTest
 
 
 class TermHolidaySerializer(serializers.ModelSerializer):
@@ -65,6 +66,7 @@ class ClassSlotSerializer(serializers.ModelSerializer):
     term_title = serializers.SerializerMethodField()
     schedule_days_display = serializers.ReadOnlyField()
     delivery_pattern_display = serializers.ReadOnlyField()
+    has_completed_level_test_placement = serializers.SerializerMethodField()
 
     class Meta:
         model = ClassSlot
@@ -73,12 +75,18 @@ class ClassSlotSerializer(serializers.ModelSerializer):
             'capacity', 'teacher_name', 'previous_teacher_name', 'time_slot', 'schedule_kind', 'schedule_days', 'schedule_days_display', 'delivery_pattern', 'delivery_pattern_display', 'rotation_group', 'notes', 'is_three_day', 'is_online', 'meeting_link',
             'assigned_level', 'current_count', 'capacity_status', 'seats_left', 'surplus',
             'real_enrolled_count', 'real_capacity_status', 'real_seats_left', 'real_surplus',
-            'updated_at', 'updated_at_jalali',
+            'updated_at', 'updated_at_jalali', 'carried_from_slot', 'has_completed_level_test_placement',
         ]
         read_only_fields = ['updated_at']
 
     def get_term_title(self, obj):
         return obj.term.title if obj.term_id else ''
+
+    def get_has_completed_level_test_placement(self, obj):
+        return LevelTest.objects.filter(
+            assigned_class_slot_id=obj.pk,
+            status=LevelTest.Status.COMPLETED,
+        ).exists()
 
 
 class LevelDemandSerializer(serializers.Serializer):

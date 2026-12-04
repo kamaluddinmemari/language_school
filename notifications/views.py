@@ -278,6 +278,20 @@ class FollowupNoticeView(APIView):
         return Response({'created': created}, status=status.HTTP_201_CREATED)
 
 
+
+
+class FollowupDeadlineAlertView(APIView):
+    """هشدار سراسری دو روز مانده به فعال‌شدن پیگیری ترمی."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        if request.user.role not in ('admin', 'office', 'employee', 'evaluator'):
+            return Response({'alerts': [], 'server_now': timezone.now().isoformat()})
+        from .followup_tasks import upcoming_followup_deadline_alerts
+        alerts = upcoming_followup_deadline_alerts()
+        return Response({'alerts': alerts, 'server_now': timezone.now().isoformat()})
+
+
 class DailyTaskListCreateView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -305,7 +319,22 @@ class DailyTaskListCreateView(APIView):
         serializer = DailyTaskSerializer(data=payload, context={'request': request})
         serializer.is_valid(raise_exception=True)
         try:
+            recurrence = serializer.validated_data.pop('recurrence', None)
             task = serializer.save(created_by=request.user)
+            if recurrence:
+                from .models import RecurringDailyTask
+                RecurringDailyTask.objects.create(
+                    task=task,
+                    reference_slot=recurrence['reference_slot_obj'],
+                    cadence_sessions=recurrence['cadence_sessions'],
+                    first_session_number=recurrence['first_session_number'],
+                    session_count=recurrence['session_count'],
+                )
+                # رکورد الگو خودش دستورِ قابل‌مشاهده نیست؛ فقط نسخه‌های موعددار نمایش داده شوند.
+                from datetime import date
+                task.start_date = date(2999, 12, 31)
+                task.end_date = date(2999, 12, 31)
+                task.save(update_fields=['start_date', 'end_date', 'updated_at'])
             valid_staff = User.objects.filter(id__in=assigned, role__in=TASK_STAFF_ROLES, is_active=True)
             task.assigned_to.set(valid_staff)
             return Response(DailyTaskSerializer(task, context={'request': request}).data, status=status.HTTP_201_CREATED)

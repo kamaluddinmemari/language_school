@@ -687,6 +687,7 @@ class EmployeeFollowupDeadlineRule(models.Model):
     class Mode(models.TextChoices):
         DATE = 'date', 'تاریخ مشخص'
         TERM_WEEK = 'term_week', 'هفتهٔ ترم'
+        TERM_SESSION = 'term_session', 'جلسهٔ ترم'
 
     class FollowupType(models.TextChoices):
         UNREGISTERED = 'unregistered', 'پیگیری افراد ثبت‌نام‌نشده'
@@ -695,6 +696,7 @@ class EmployeeFollowupDeadlineRule(models.Model):
         CONSECUTIVE_DROPOUTS = 'consecutive-dropouts', 'پیگیری ریزشی‌های دو ترم متوالی'
         CLASS_SURVEY = 'class-survey', 'پیگیری نظرسنجی کلاس‌ها'
         GRADUATE_INFORMATION = 'graduate-information', 'ارسال و دریافت اطلاعات فارغ‌التحصیلان'
+        LIBRARY = 'library', 'پیگیری کتابخانه'
 
     term = models.ForeignKey(
         'class_management.Term', on_delete=models.CASCADE,
@@ -702,10 +704,24 @@ class EmployeeFollowupDeadlineRule(models.Model):
     )
     followup_type = models.CharField(max_length=30, choices=FollowupType.choices, default=FollowupType.UNREGISTERED)
     enabled = models.BooleanField(default=False)
+    is_recurring = models.BooleanField(default=False, help_text='این ددلاین برای همهٔ ترم‌ها و سال‌های آینده تکرار شود')
+    alert_enabled = models.BooleanField(default=True, help_text='پیش از ددلاین برای آماده‌سازی پیگیری پیام تولید شود')
+    alert_days_before = models.PositiveSmallIntegerField(default=2, help_text='چند روز پیش از ددلاین پیام هشدار ساخته شود')
+    alert_title = models.CharField(max_length=180, blank=True, default='', help_text='عنوان سفارشی پیام هشدار؛ خالی = عنوان پیش‌فرض')
+    alert_body = models.TextField(blank=True, default='', help_text='متن سفارشی پیام هشدار؛ خالی = متن پیش‌فرض')
+    alert_is_starred = models.BooleanField(default=True, help_text='پیام راهنما ستاره‌دار باشد')
+    alert_is_information = models.BooleanField(default=True, help_text='پیام اطلاع‌رسانی و بدون تیک انجام باشد')
+    alert_show_body_with_title = models.BooleanField(default=True, help_text='متن پیام کنار عنوان نمایش داده شود')
     mode = models.CharField(max_length=12, choices=Mode.choices, default=Mode.DATE)
-    deadline_date = models.DateField(null=True, blank=True)
-    deadline_time = models.TimeField(default=datetime_time(23, 59))
-    deadline_week = models.PositiveSmallIntegerField(null=True, blank=True)
+    deadline_date = models.DateField(null=True, blank=True, help_text='تاریخ شروع بازهٔ ددلاین')
+    deadline_time = models.TimeField(default=datetime_time(23, 59), help_text='ساعت شروع ددلاین')
+    deadline_end_date = models.DateField(null=True, blank=True, help_text='تاریخ پایان بازهٔ ددلاین')
+    deadline_end_time = models.TimeField(default=datetime_time(23, 59), help_text='ساعت پایان ددلاین')
+    deadline_week = models.PositiveSmallIntegerField(null=True, blank=True, help_text='هفتهٔ شروع ددلاین')
+    deadline_end_week = models.PositiveSmallIntegerField(null=True, blank=True, help_text='هفتهٔ پایان ددلاین')
+    deadline_session_number = models.PositiveSmallIntegerField(null=True, blank=True, help_text='جلسهٔ شروع ددلاین')
+    deadline_end_session_number = models.PositiveSmallIntegerField(null=True, blank=True, help_text='جلسهٔ پایان ددلاین')
+    reference_slot = models.ForeignKey('class_management.ClassSlot', on_delete=models.SET_NULL, null=True, blank=True, related_name='employee_followup_deadline_rules')
     assigned_employees = models.ManyToManyField(
         User, blank=True, related_name='employee_followup_deadline_rules',
     )
@@ -714,7 +730,7 @@ class EmployeeFollowupDeadlineRule(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        constraints = [models.UniqueConstraint(fields=['term', 'followup_type'], name='unique_employee_followup_deadline_per_term_type')]
+        constraints = [models.UniqueConstraint(fields=['term', 'followup_type', 'is_recurring'], name='unique_employee_followup_deadline_per_scope')]
 
     def resolved_deadline_at(self):
         if not self.enabled:
@@ -723,12 +739,47 @@ class EmployeeFollowupDeadlineRule(models.Model):
         if self.mode == self.Mode.TERM_WEEK and self.deadline_week and self.term_id:
             from datetime import timedelta
             due_date = self.term.start_date + timedelta(days=(int(self.deadline_week) * 7) - 1)
-            if self.term.end_date and due_date > self.term.end_date:
-                due_date = self.term.end_date
+        elif self.mode == self.Mode.TERM_SESSION and self.deadline_session_number and self.term_id:
+            # یک کلاس نماینده، تقویم واقعی جلسات ترم (ازجمله تعطیلات) را تعیین می‌کند.
+            from class_management.attendance import attendance_session_dates_for_slot
+            slot = self.reference_slot or self.term.class_slots.order_by('id').first()
+            dates = attendance_session_dates_for_slot(slot, session_count=max(15, int(self.deadline_session_number))) if slot else []
+            due_date = dates[int(self.deadline_session_number) - 1] if len(dates) >= int(self.deadline_session_number) else None
+        if self.term.end_date and due_date and due_date > self.term.end_date:
+            due_date = self.term.end_date
         if not due_date:
             return None
         from datetime import datetime
         naive = datetime.combine(due_date, self.deadline_time)
+        return timezone.make_aware(naive, timezone.get_current_timezone()) if timezone.is_naive(naive) else naive
+
+    def resolved_deadline_end_at(self):
+        if not self.enabled:
+            return None
+        # تنظیمات قدیمی پایان را برابر شروع در نظر می‌گیرند.
+        end_date = self.deadline_end_date or self.deadline_date
+        if self.mode == self.Mode.TERM_WEEK and (self.deadline_end_week or self.deadline_week) and self.term_id:
+            from datetime import timedelta
+            end_date = self.term.start_date + timedelta(days=(int(self.deadline_end_week or self.deadline_week) * 7) - 1)
+        elif self.mode == self.Mode.TERM_SESSION and (self.deadline_end_session_number or self.deadline_session_number) and self.term_id:
+            from class_management.attendance import attendance_session_dates_for_slot
+            number = int(self.deadline_end_session_number or self.deadline_session_number)
+            start_number = int(self.deadline_session_number or 1)
+            end_term = self.term
+            # جلسهٔ پایان کوچک‌تر یعنی بازه از تعطیلات میان‌ترم عبور کرده و پایان در ترم بعد است.
+            if number < start_number:
+                end_term = type(self.term).objects.filter(start_date__gt=self.term.start_date).order_by('start_date', 'id').first()
+            slot = (end_term.class_slots.order_by('id').first() if end_term else None)
+            dates = attendance_session_dates_for_slot(slot, session_count=max(15, number)) if slot else []
+            end_date = dates[number - 1] if len(dates) >= number else None
+            if end_term and end_term.end_date and end_date and end_date > end_term.end_date:
+                end_date = end_term.end_date
+        if self.term.end_date and end_date and end_date > self.term.end_date and self.mode != self.Mode.TERM_SESSION:
+            end_date = self.term.end_date
+        if not end_date:
+            return None
+        from datetime import datetime
+        naive = datetime.combine(end_date, self.deadline_end_time or self.deadline_time)
         return timezone.make_aware(naive, timezone.get_current_timezone()) if timezone.is_naive(naive) else naive
 
 

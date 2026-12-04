@@ -243,8 +243,8 @@ class GraduatedStudentInfo(models.Model):
 class TermSetting(models.Model):
     """تنظیم سراسری (تک‌ردیفی) ترم جاری.
 
-    force_latest_term: اگر روشن باشد، حتی وقتی تاریخ شروع (یا پیش‌ثبت‌نام) ترم بعد نرسیده، «آخرین ترم تعریف‌شده»
-    ترم جاری حساب می‌شود. این تیک مستقل از تاریخ پیش‌ثبت‌نام است و فقط بیرون از بازهٔ پیش‌ثبت‌نام اثر دارد.
+    force_latest_term برای سازگاری با تنظیمات قدیمی نگهداری می‌شود؛ انتخاب پیش‌فرض ترم
+    همیشه بر پایهٔ تاریخ شروع واقعی است و این گزینه آن را جلو نمی‌اندازد.
     """
     force_latest_term = models.BooleanField(default=False)
     updated_at = models.DateTimeField(auto_now=True)
@@ -269,21 +269,12 @@ def get_latest_term_for_pre_registration(today=None):
 
 def get_current_term(today=None):
     """
-    ترم جاری — منبع واحد برای همهٔ بخش‌ها:
-    ۱) معیار اصلی: ترمی که امروز داخل بازهٔ یک‌هفته‌ایِ «شروع پیش‌ثبت‌نام» آن است یا تاریخ شروعش رسیده؛ از بین این‌ها
-       آخرین (بر اساس تاریخ شروع) انتخاب می‌شود.
-    ۲) اگر بیرون از بازهٔ پیش‌ثبت‌نام باشیم و تیک «آخرین ترم موجود» فعال باشد: آخرین ترم تعریف‌شده، حتی اگر زمانش نرسیده.
+    ترم جاری عمومی: آخرین ترمی که تاریخ شروع واقعی آن رسیده است.
+    برای تعیین‌سطح و ثبت کلاسِ نتیجهٔ آن، از get_latest_term_for_pre_registration استفاده می‌شود.
     """
     today = today or timezone.localdate()
-    terms = list(Term.objects.filter(start_date__isnull=False))
-    if not terms:
-        return None
-    ordered = sorted(terms, key=lambda t: (t.start_date, t.id), reverse=True)
-    in_window = any(t.in_pre_registration(today) for t in terms)
-    if not in_window and TermSetting.get().force_latest_term:
-        return ordered[0]
-    candidates = [t for t in ordered if t.start_date <= today or t.in_pre_registration(today)]
-    return candidates[0] if candidates else None
+    return Term.objects.filter(start_date__isnull=False, start_date__lte=today).order_by('-start_date', '-id').first() \
+        or Term.objects.filter(start_date__isnull=False).order_by('start_date', 'id').first()
 
 
 class TermHoliday(models.Model):

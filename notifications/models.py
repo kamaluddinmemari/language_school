@@ -87,8 +87,13 @@ class DailyTask(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
     class Meta:
         ordering = ['start_date', 'created_at', 'id']
+        constraints = [
+            models.UniqueConstraint(fields=['source_key'], condition=models.Q(source_key__startswith='recurrence:'), name='unique_recurring_daily_task_source_key'),
+        ]
     def __str__(self):
         return self.title
+
+
     @property
     def deadline_at(self):
         """زمان پایان مهلت (aware) یا None. دستور «هر روز تکرار» ددلاین ندارد؛ اگر فقط تاریخ پایان باشد، پایان همان روز."""
@@ -100,6 +105,29 @@ class DailyTask(models.Model):
     def created_at_jalali(self):
         import jdatetime
         return jdatetime.datetime.fromgregorian(datetime=timezone.localtime(self.created_at)).strftime('%Y/%m/%d - %H:%M')
+
+
+class RecurringDailyTask(models.Model):
+    """A task template repeated at session-number intervals over a same-year slot chain."""
+    task = models.OneToOneField(DailyTask, on_delete=models.CASCADE, related_name='recurrence')
+    reference_slot = models.ForeignKey(
+        'class_management.ClassSlot', on_delete=models.CASCADE, related_name='daily_task_recurrences'
+    )
+    cadence_sessions = models.PositiveSmallIntegerField(help_text='Repeat every N attendance sessions')
+    first_session_number = models.PositiveSmallIntegerField(default=1)
+    session_count = models.PositiveSmallIntegerField(default=15)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=models.Q(cadence_sessions__gte=1), name='recurring_task_cadence_positive'),
+            models.CheckConstraint(condition=models.Q(first_session_number__gte=1), name='recurring_task_first_session_positive'),
+            models.CheckConstraint(condition=models.Q(session_count__gte=1), name='recurring_task_session_count_positive'),
+        ]
+
+    def __str__(self):
+        return f'{self.task} — every {self.cadence_sessions} sessions'
 
 
 class DailyTaskCompletion(models.Model):

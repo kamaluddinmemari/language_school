@@ -1,5 +1,7 @@
 from django.db.models import Sum, F, IntegerField, Max, Count
 from django.db.models.functions import Coalesce
+from django.db import transaction
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, status
 from rest_framework.views import APIView
@@ -47,7 +49,42 @@ class BookDetailView(generics.RetrieveUpdateDestroyAPIView):
     def update(self, request, *args, **kwargs):
         if not self.check_permission(request):
             return Response({'error': 'دسترسی ندارید'}, status=status.HTTP_403_FORBIDDEN)
-        return super().update(request, *args, **kwargs)
+        partial = kwargs.pop('partial', False)
+        with transaction.atomic():
+            book = get_object_or_404(Book.objects.select_for_update(), pk=self.kwargs['pk'])
+            previous_stock = book.current_stock
+            previous_sale_price = book.unit_price
+            serializer = self.get_serializer(book, data=request.data, partial=partial)
+            serializer.is_valid(raise_exception=True)
+            book = serializer.save()
+            stock_delta = book.current_stock - previous_stock
+            inventory_adjustment = None
+            if stock_delta < 0:
+                quantity = -stock_delta
+                BookSale.objects.create(
+                    book=book,
+                    quantity=quantity,
+                    unit_price_at_sale=previous_sale_price,
+                    sold_by=request.user,
+                )
+                inventory_adjustment = {
+                    'type': 'sale', 'quantity': quantity,
+                    'unit_price': previous_sale_price,
+                }
+            elif stock_delta > 0:
+                BookStockAddition.objects.create(
+                    book=book,
+                    quantity=stock_delta,
+                    unit_purchase_price_at_addition=book.purchase_price,
+                    added_by=request.user,
+                )
+                inventory_adjustment = {
+                    'type': 'addition', 'quantity': stock_delta,
+                    'unit_price': book.purchase_price,
+                }
+        response_data = serializer.data
+        response_data['inventory_adjustment'] = inventory_adjustment
+        return Response(response_data)
 
     def destroy(self, request, *args, **kwargs):
         if not self.check_permission(request):
@@ -136,7 +173,11 @@ class AddBookStockView(APIView):
         serializer.is_valid(raise_exception=True)
         quantity = serializer.validated_data['quantity']
 
-        addition = BookStockAddition.objects.create(book=book, quantity=quantity, added_by=request.user)
+        addition = BookStockAddition.objects.create(
+            book=book, quantity=quantity,
+            unit_purchase_price_at_addition=book.purchase_price,
+            added_by=request.user,
+        )
         book.current_stock += quantity
         book.save()
 
@@ -187,7 +228,7 @@ class LibraryStatsView(APIView):
         sales_by_book, additions_by_book = {}, {}
         for sale in sales_qs.only('book_id', 'quantity', 'unit_price_at_sale'):
             sales_by_book.setdefault(sale.book_id, []).append(sale)
-        for addition in additions_qs.only('book_id', 'quantity'):
+        for addition in additions_qs.only('book_id', 'quantity', 'unit_purchase_price_at_addition'):
             additions_by_book.setdefault(addition.book_id, []).append(addition)
         forecast_ctx = fc.build_context(request.query_params.get('forecast_term'))
         ser_ctx = {'request': request, 'forecast': forecast_ctx}
@@ -210,7 +251,10 @@ class LibraryStatsView(APIView):
             b_sales_qty = sum(s.quantity for s in b_sales)
             b_sales_rev = sum(s.total_price for s in b_sales)
             b_added_qty = sum(a.quantity for a in b_additions)
-            b_added_cost = b.purchase_price * b_added_qty
+            b_added_cost = sum(
+                a.quantity * (a.unit_purchase_price_at_addition if a.unit_purchase_price_at_addition is not None else b.purchase_price)
+                for a in b_additions
+            )
             b_cogs = b.purchase_price * b_sales_qty
             b_profit = b_sales_rev - b_cogs
 
@@ -488,7 +532,7 @@ class LibrarySalesReportView(APIView):
       daily: date_from و date_to (YYYY-MM-DD؛ خالی = امروز) — فروش همین بازه، با جمع هر روز
       term:  term=<id> (خالی = ترم جاریِ واقعی) — از تاریخ شروع تا پایان ترم (و حداکثر تا امروز)
       group_by=book|level (پیش‌فرض book)
-    خروجی هر ردیف: تعداد فروش، درآمد، هزینهٔ خرید (قیمت خرید فعلی کتاب × تعداد) و سود.
+    خروجی هر ردیف: فروش و سود، به‌علاوهٔ تعداد و بهای خرید/افزایش موجودی در همان بازه.
     «سطح» هر کتاب از سطح‌های ملاک همان کتاب می‌آید (کتابی که سطح ندارد زیر «بدون سطح» می‌رود؛
     کتابی با چند سطح، با ترکیب همان سطوح یک ردیف می‌شود).
     """
@@ -523,6 +567,9 @@ class LibrarySalesReportView(APIView):
                 date_from, date_to = date_to, date_from
 
         sales = BookSale.objects.filter(sold_at__date__gte=date_from, sold_at__date__lte=date_to).select_related('book')
+        additions = BookStockAddition.objects.filter(
+            added_at__date__gte=date_from, added_at__date__lte=date_to,
+        ).select_related('book')
         # «افرادی که باید می‌خریدند» = تعداد ملاک خرید هر کتاب (پیش‌بینی/ثبت‌نام ترم ملاک × درصد خرید)؛
         # «خریده‌اند» = فروش همان کتاب از ابتدای ترم تا پایان بازه؛ «هنوز نخریده‌اند» = اختلاف (حداقل صفر)
         forecast_ctx = fc.build_context(request.query_params.get('forecast_term'))
@@ -535,7 +582,7 @@ class LibrarySalesReportView(APIView):
         for sale in BookSale.objects.filter(sold_at__date__gte=bought_from, sold_at__date__lte=date_to):
             bought_of[sale.book_id] = bought_of.get(sale.book_id, 0) + sale.quantity
         groups, days = {}, {}
-        total = {'quantity': 0, 'revenue': 0, 'cost': 0, 'profit': 0}
+        total = {'quantity': 0, 'revenue': 0, 'cost': 0, 'profit': 0, 'stock_added_quantity': 0, 'stock_added_cost': 0}
         for sale in sales:
             book = sale.book
             if group_by == 'level':
@@ -545,7 +592,7 @@ class LibrarySalesReportView(APIView):
                 key, label = book.id, book.title
             revenue = sale.unit_price_at_sale * sale.quantity
             cost = book.purchase_price * sale.quantity
-            row = groups.setdefault(key, {'label': label, 'quantity': 0, 'revenue': 0, 'cost': 0, 'profit': 0, 'books': set(), 'book_ids': set()})
+            row = groups.setdefault(key, {'label': label, 'quantity': 0, 'revenue': 0, 'cost': 0, 'profit': 0, 'stock_added_quantity': 0, 'stock_added_cost': 0, 'books': set(), 'book_ids': set()})
             row['book_ids'].add(book.id)
             row['quantity'] += sale.quantity
             row['revenue'] += revenue
@@ -553,7 +600,7 @@ class LibrarySalesReportView(APIView):
             row['profit'] += revenue - cost
             row['books'].add(book.title)
             day = timezone.localtime(sale.sold_at).date().isoformat()
-            d = days.setdefault(day, {'date': day, 'quantity': 0, 'revenue': 0, 'cost': 0, 'profit': 0})
+            d = days.setdefault(day, {'date': day, 'quantity': 0, 'revenue': 0, 'cost': 0, 'profit': 0, 'stock_added_quantity': 0, 'stock_added_cost': 0})
             d['quantity'] += sale.quantity
             d['revenue'] += revenue
             d['cost'] += cost
@@ -562,6 +609,29 @@ class LibrarySalesReportView(APIView):
             total['revenue'] += revenue
             total['cost'] += cost
             total['profit'] += revenue - cost
+        for addition in additions:
+            book = addition.book
+            if group_by == 'level':
+                levels = fc.levels_for_book(book)
+                key = label = ' + '.join(levels) if levels else 'بدون سطح'
+            else:
+                key, label = book.id, book.title
+            row = groups.setdefault(key, {'label': label, 'quantity': 0, 'revenue': 0, 'cost': 0, 'profit': 0, 'stock_added_quantity': 0, 'stock_added_cost': 0, 'books': set(), 'book_ids': set()})
+            purchase_price = addition.unit_purchase_price_at_addition
+            if purchase_price is None:
+                purchase_price = book.purchase_price
+            added_cost = purchase_price * addition.quantity
+            row['stock_added_quantity'] += addition.quantity
+            row['stock_added_cost'] += added_cost
+            row['books'].add(book.title)
+            row['book_ids'].add(book.id)
+            day = timezone.localtime(addition.added_at).date().isoformat()
+            d = days.setdefault(day, {'date': day, 'quantity': 0, 'revenue': 0, 'cost': 0, 'profit': 0, 'stock_added_quantity': 0, 'stock_added_cost': 0})
+            d['stock_added_quantity'] += addition.quantity
+            d['stock_added_cost'] += added_cost
+            total['stock_added_quantity'] += addition.quantity
+            total['stock_added_cost'] += added_cost
+
         # کتاب/سطح‌هایی که در این بازه فروشی نداشته‌اند ولی خریدار باید داشته باشند هم با فروش صفر می‌آیند
         for book in all_books:
             if not target_of.get(book.id):
@@ -571,7 +641,7 @@ class LibrarySalesReportView(APIView):
                 key = label = ' + '.join(levels) if levels else 'بدون سطح'
             else:
                 key, label = book.id, book.title
-            row = groups.setdefault(key, {'label': label, 'quantity': 0, 'revenue': 0, 'cost': 0, 'profit': 0, 'books': set(), 'book_ids': set()})
+            row = groups.setdefault(key, {'label': label, 'quantity': 0, 'revenue': 0, 'cost': 0, 'profit': 0, 'stock_added_quantity': 0, 'stock_added_cost': 0, 'books': set(), 'book_ids': set()})
             row['books'].add(book.title)
             row['book_ids'].add(book.id)
         rows = []

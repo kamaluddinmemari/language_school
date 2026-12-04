@@ -82,7 +82,11 @@ class Book(models.Model):
     @property
     def total_cost(self):
         """هزینه‌ی کل خرید — بر اساس همه‌ی جلدهایی که تا الان خریداری و وارد موجودی شدن"""
-        return self.purchase_price * self.total_units_acquired
+        additions_cost = sum(
+            a.quantity * (a.unit_purchase_price_at_addition if a.unit_purchase_price_at_addition is not None else self.purchase_price)
+            for a in self.stock_additions.all()
+        )
+        return self.purchase_price * self.initial_stock + additions_cost
 
     @property
     def cost_of_goods_sold(self):
@@ -106,6 +110,10 @@ class BookStockAddition(models.Model):
     """هر بار که با دکمه‌ی «+ افزودن» به موجودی یک کتاب اضافه می‌شود، یک رکورد اینجا ثبت می‌شود"""
     book = models.ForeignKey(Book, on_delete=models.CASCADE, related_name='stock_additions')
     quantity = models.PositiveIntegerField()
+    unit_purchase_price_at_addition = models.PositiveIntegerField(
+        null=True, blank=True, default=None,
+        help_text='قیمت خرید هر جلد هنگام ثبت تأمین موجودی؛ برای حفظ سابقهٔ بهای خرید',
+    )
     added_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='book_stock_additions')
     added_at = models.DateTimeField(auto_now_add=True)
 

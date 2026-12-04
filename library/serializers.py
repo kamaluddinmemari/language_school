@@ -42,6 +42,11 @@ class BookSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['created_at', 'updated_at']
 
+    def validate_current_stock(self, value):
+        if value < 0:
+            raise serializers.ValidationError('موجودی فعلی نمی‌تواند منفی باشد')
+        return value
+
     def _fc(self, obj):
         # یک‌بار برای کل درخواست ساخته می‌شود (context مشترک بین همه‌ی کتاب‌ها)
         ctx = self.context.get('forecast')
@@ -152,8 +157,8 @@ class BookStockAdditionSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = BookStockAddition
-        fields = ['id', 'book', 'quantity', 'added_by', 'added_by_name', 'added_at', 'added_at_jalali']
-        read_only_fields = ['added_by', 'added_at']
+        fields = ['id', 'book', 'quantity', 'unit_purchase_price_at_addition', 'added_by', 'added_by_name', 'added_at', 'added_at_jalali']
+        read_only_fields = ['unit_purchase_price_at_addition', 'added_by', 'added_at']
 
     def get_added_by_name(self, obj):
         return f"{obj.added_by.first_name} {obj.added_by.last_name}" if obj.added_by else '—'

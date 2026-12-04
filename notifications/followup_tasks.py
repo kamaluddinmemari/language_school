@@ -54,8 +54,12 @@ def _desired():
     kinds = EmployeeFollowupDeadlineRule.FollowupType
     labels = dict(kinds.choices)
     terms = _terms()
-    rules = {(rule.term_id, rule.followup_type): rule for rule in
-             EmployeeFollowupDeadlineRule.objects.filter(term__in=[t.pk for t in terms]).prefetch_related('assigned_employees')}
+    rules = {}
+    for rule in EmployeeFollowupDeadlineRule.objects.filter(term__in=[t.pk for t in terms]).prefetch_related('assigned_employees'):
+        key = (rule.term_id, rule.followup_type)
+        # ددلاین تکیِ همان ترم اولویت دارد؛ اگر وجود نداشت، الگوی دوره‌ای خوانده می‌شود.
+        if key not in rules or not rule.is_recurring:
+            rules[key] = rule
     groups = []  # (نوع، ترم یا None، {کارمند: تعداد})
     groups.append((kinds.WAITING_LIST, None, _counts(NewLead.objects.exclude(status=NewLead.Status.CANCELLED))))
     for term in terms:
@@ -147,3 +151,80 @@ def sync_followup_tasks(force=False):
                     task.save(update_fields=changed + ['updated_at'])
             for task in existing.values():
                 delete_generated_task(task)
+
+
+def upcoming_followup_deadline_alerts():
+    """Return upcoming deadlines and create one starred guide task per term/type."""
+    from leads.models import EmployeeFollowupDeadlineRule
+    from accounts.models import User
+    from .models import DailyTask
+    now = timezone.now()
+    until = now + timedelta(days=2)
+    alerts = []
+    staff = list(User.objects.filter(role__in=('admin', 'office', 'employee'), is_active=True))
+    rules = list(EmployeeFollowupDeadlineRule.objects.filter(enabled=True).select_related('term', 'reference_slot').prefetch_related('assigned_employees'))
+    # برای ترم‌های آینده که هنوز رکورد جداگانه ندارند، از الگوی دوره‌ای یک نمونهٔ محاسباتی می‌سازیم.
+    from class_management.models import Term
+    import copy
+    explicit_terms = {(rule.term_id, rule.followup_type) for rule in rules if not rule.is_recurring}
+    candidates = list(rules)
+    for rule in rules:
+        if not rule.is_recurring:
+            continue
+        for future in Term.objects.filter(start_date__gt=rule.term.start_date).order_by('start_date', 'id')[:12]:
+            if (future.pk, rule.followup_type) in explicit_terms:
+                continue
+            preview = copy.copy(rule)
+            preview.term = future
+            if preview.mode == preview.Mode.TERM_SESSION:
+                preview.reference_slot = future.class_slots.order_by('id').first()
+            candidates.append(preview)
+    labels = dict(EmployeeFollowupDeadlineRule.FollowupType.choices)
+    for rule in candidates:
+        due = rule.resolved_deadline_at()
+        if not due or not rule.alert_enabled:
+            continue
+        end_due = rule.resolved_deadline_end_at() or due
+        alert_at = due - timedelta(days=max(0, int(rule.alert_days_before or 0)))
+        if alert_at > now or due < now:
+            continue
+        key = f'followup-deadline:{rule.term_id}:{rule.followup_type}:{"recurring" if rule.is_recurring else "one-off"}'
+        due_local = timezone.localtime(due)
+        end_due_local = timezone.localtime(end_due)
+        alert_local = timezone.localtime(alert_at)
+        employee_list = list(rule.assigned_employees.all())
+        if rule.followup_type == EmployeeFollowupDeadlineRule.FollowupType.LIBRARY and not employee_list:
+            # پیگیری کتابخانه باید حتماً به کارمند ارجاع شود؛ هرگز به همهٔ کارکنان نشت نکند.
+            continue
+        if not employee_list:
+            employee_list = staff
+        names = '، '.join((u.get_full_name().strip() or u.username) for u in employee_list) or 'کارمندان مربوط'
+        followup_title = labels.get(rule.followup_type, rule.followup_type)
+        values = {'followup_title': followup_title, 'term_title': rule.term.title, 'days_before': int(rule.alert_days_before or 0), 'employees': names}
+        default_title = f'راهنمای آماده‌سازی پیگیری: {followup_title}'
+        default_body = (f'این پیگیری در ترم «{rule.term.title}» {int(rule.alert_days_before or 0)} روز دیگر در جلسه {rule.deadline_session_number or rule.deadline_week or "مشخص‌شده"} فعال می‌شود.\n'
+                        f'لطفاً موارد پیگیری و کارمندان مسئول را بررسی و تنظیم کنید. مسئولان فعلی: {names}.\n'
+                        'برای ورود مستقیم به بخش پیگیری، روی لینک زیر بزنید. این پیام راهنما به‌صورت خودکار تولید شده است.')
+        def render(template, fallback):
+            try:
+                return (template or fallback).format(**values)
+            except (KeyError, ValueError):
+                return template or fallback
+        title = render(rule.alert_title, default_title)[:180]
+        body = render(rule.alert_body, default_body)
+        task, created = DailyTask.objects.get_or_create(source_key=key, defaults={
+            'title': title, 'body': body, 'link_label': 'تنظیم پیگیری این ترم',
+            'link_url': f'/employee-followups?term_id={rule.term_id}&followup_type={rule.followup_type}',
+            'start_date': alert_local.date(), 'end_date': end_due_local.date(),
+            'end_time': end_due_local.time().replace(microsecond=0), 'is_information': rule.alert_is_information,
+            'show_body_with_title': rule.alert_show_body_with_title, 'is_active': True, 'is_starred': rule.alert_is_starred,
+        })
+        if not created:
+            updates = {'title': title, 'body': body, 'start_date': alert_local.date(), 'end_date': end_due_local.date(), 'end_time': end_due_local.time().replace(microsecond=0), 'is_information': rule.alert_is_information, 'show_body_with_title': rule.alert_show_body_with_title, 'is_starred': rule.alert_is_starred, 'is_active': True}
+            changed = [k for k,v in updates.items() if getattr(task,k) != v]
+            if changed:
+                for field in changed: setattr(task, field, updates[field])
+                task.save(update_fields=changed + ['updated_at'])
+        task.assigned_to.set(employee_list)
+        alerts.append({'key': key, 'term_id': rule.term_id, 'term_title': rule.term.title, 'followup_type': rule.followup_type, 'followup_title': labels.get(rule.followup_type, rule.followup_type), 'due_at': due.isoformat(), 'due_at_jalali': due_local.strftime('%Y/%m/%d - %H:%M'), 'assigned_names': [u.get_full_name().strip() or u.username for u in employee_list]})
+    return alerts

@@ -40,7 +40,7 @@ from .serializers import (
     ClassAttendanceSerializer, OnlineCourseTransferSerializer, OnlineCourseActionRequestSerializer,
     OnlineCourseActionRequestCreateSerializer, OnlineCourseActionRequestReviewSerializer,
 )
-from level_tests.models import LevelTest
+from level_tests.models import LevelTest, StandardLevel
 from accounts.menu_permissions import can_edit_menu, can_view_menu
 from .allocation import allocate_classes
 from .disciplinary import disciplinary_guard
@@ -86,7 +86,7 @@ def _next_level_for_carryover(level_code, terminal_levels=None):
     current = StandardLevel.objects.filter(code__iexact=raw).first()
     if current:
         if current.is_terminal:
-            return raw, f'سطح «{raw}» سطح پایانی رده «{current.get_age_group_display()}» است؛ دانش‌آموزان برای ثبت‌نام ترم بعد نیازمند تعیین سطح می‌باشند.'
+            return raw, f'سطح «{raw}» سطح پایانی رده «{current.get_age_group_display()}» است؛ دانش‌آموزان برای ترم بعد نیازمند تعیین سطح/آزمون تعیین سطح می‌باشند.'
         siblings = list(StandardLevel.objects.filter(age_group=current.age_group).order_by('order', 'code'))
         idx = next((i for i, lvl in enumerate(siblings) if lvl.code.lower() == normalized), -1)
         if idx >= 0 and idx + 1 < len(siblings):
@@ -325,6 +325,15 @@ class CarryClassesToNextTermView(APIView):
                 if fixed_time:
                     time_slot = fixed_time
                 automatic_level, level_warning = _next_level_for_carryover(source.assigned_level, terminal_levels)
+                source_level = StandardLevel.objects.filter(code__iexact=str(source.assigned_level or '').strip()).first()
+                if source_level and source_level.age_group == StandardLevel.AgeGroup.ADULT and (
+                    source_level.is_terminal or source_level.code.strip() == '600'
+                ):
+                    skipped.append({
+                        'source_id': source.id,
+                        'reason': f'کلاس سطح پایانی بزرگسالان ({source_level.code}) به ترم بعد منتقل نشد؛ دوره بزرگسالان پایان یافته است.',
+                    })
+                    continue
                 assigned_level = str(row['assigned_level']).strip() if 'assigned_level' in row else automatic_level
                 if assigned_level == automatic_level and level_warning:
                     warnings.append({'source_id': source.id, 'number': source.number, 'level': source.assigned_level or '', 'message': level_warning})
@@ -1490,15 +1499,22 @@ class GraduatedStudentsView(APIView):
         User = get_user_model()
         # نام استاد ممکن است فقط روی کلاس ثبت شده باشد و حساب کاربری او نقشِ
         # teacher-like نداشته باشد؛ هر دو منبع را برای فهرست دستی جمع می‌کنیم.
+        teacher_accounts = User.objects.filter(role__in=User.TEACHER_LIKE_ROLES)
+        inactive_teacher_names = {
+            f"{teacher.first_name or ''} {teacher.last_name or ''}".strip().casefold()
+            for teacher in teacher_accounts.filter(is_teaching_active=False)
+            if f"{teacher.first_name or ''} {teacher.last_name or ''}".strip()
+        }
         teachers = {
             f"{teacher.first_name or ''} {teacher.last_name or ''}".strip()
-            for teacher in User.objects.filter(role__in=User.TEACHER_LIKE_ROLES)
+            for teacher in teacher_accounts.filter(is_teaching_active=True)
             if f"{teacher.first_name or ''} {teacher.last_name or ''}".strip()
         }
         teachers.update(
             name.strip() for name in ClassSlot.objects.all()
             .exclude(teacher_name__isnull=True).exclude(teacher_name__exact='')
-            .values_list('teacher_name', flat=True) if name and name.strip()
+            .values_list('teacher_name', flat=True)
+            if name and name.strip() and name.strip().casefold() not in inactive_teacher_names
         )
         teachers = sorted(teachers, key=str.casefold)
         not_eligible_archive = []
