@@ -2189,7 +2189,7 @@ class EmployeeFollowupDeadlineView(APIView):
             return Response({'error': 'نوع پیگیری را مشخص کنید'}, status=status.HTTP_400_BAD_REQUEST)
         is_recurring = str(request.data.get('is_recurring', '')).lower() in ('1', 'true', 'yes', 'on')
         assigned_employee_ids = None
-        if followup_type in (EmployeeFollowupDeadlineRule.FollowupType.GRADUATE_INFORMATION, EmployeeFollowupDeadlineRule.FollowupType.LIBRARY) and 'assigned_employee_ids' in request.data:
+        if followup_type in (EmployeeFollowupDeadlineRule.FollowupType.GRADUATE_INFORMATION, EmployeeFollowupDeadlineRule.FollowupType.LIBRARY, EmployeeFollowupDeadlineRule.FollowupType.WEAK_STUDENTS) and 'assigned_employee_ids' in request.data:
             raw_employee_ids = request.data.get('assigned_employee_ids')
             if not isinstance(raw_employee_ids, list):
                 return Response({'error': 'فهرست کارمندان مسئول نامعتبر است'}, status=status.HTTP_400_BAD_REQUEST)
@@ -2202,8 +2202,8 @@ class EmployeeFollowupDeadlineView(APIView):
             if valid_ids != set(assigned_employee_ids):
                 return Response({'error': 'یکی از کارمندان انتخاب‌شده فعال یا مجاز نیست'}, status=status.HTTP_400_BAD_REQUEST)
         enabled = str(request.data.get('enabled', '')).lower() in ('1', 'true', 'yes', 'on')
-        if followup_type == EmployeeFollowupDeadlineRule.FollowupType.LIBRARY and enabled and not assigned_employee_ids:
-            return Response({'error': 'برای فعال‌کردن پیگیری کتابخانه، حداقل یک کارمند مسئول انتخاب کنید'}, status=status.HTTP_400_BAD_REQUEST)
+        if followup_type in (EmployeeFollowupDeadlineRule.FollowupType.LIBRARY, EmployeeFollowupDeadlineRule.FollowupType.WEAK_STUDENTS) and enabled and not assigned_employee_ids:
+            return Response({'error': 'برای فعال‌کردن این پیگیری، حداقل یک کارمند مسئول انتخاب کنید'}, status=status.HTTP_400_BAD_REQUEST)
         alert_enabled = str(request.data.get('alert_enabled', 'true')).lower() in ('1', 'true', 'yes', 'on')
         try:
             alert_days_before = int(request.data.get('alert_days_before', 2))
@@ -2280,6 +2280,7 @@ class EmployeeFollowupProgressView(APIView):
         except (TypeError, ValueError):
             return Response({'error': 'شناسه کارمند یا ترم نامعتبر است'}, status=status.HTTP_400_BAD_REQUEST)
         from class_management.models import ClassSurveyResponse, DropoutExtractFollowUp
+        from class_management.carryover import registered_national_codes
         items = {}
         def add(key, total, completed):
             total, completed = int(total), min(int(completed), int(total))
@@ -2291,7 +2292,8 @@ class EmployeeFollowupProgressView(APIView):
         add('unregistered', unregistered.exclude(status=UnregisteredStudent.Status.REGISTERED).count(), unregistered.filter(followups__isnull=False).distinct().count())
         debtors = Debtor.objects.filter(term_id=term_id, assigned_to_id=employee_id)
         add('debtors', debtors.exclude(status=Debtor.Status.SETTLED).count(), debtors.filter(followups__isnull=False).distinct().count())
-        dropout = DropoutExtractFollowUp.objects.filter(term_id=term_id, assigned_to_id=employee_id)
+        dropout = DropoutExtractFollowUp.objects.filter(term_id=term_id, assigned_to_id=employee_id).exclude(
+            national_code__in=registered_national_codes(term_id))
         add('consecutive-dropouts', dropout.exclude(not_coming=True).count(), dropout.filter(Q(contacted=True) | Q(not_coming=True)).count())
         survey = ClassSurveyResponse.objects.filter(survey_list__term_id=term_id, assigned_to_id=employee_id)
         add('class-survey', survey.count(), survey.filter(completed=True).count())
@@ -2301,11 +2303,13 @@ class EmployeeFollowupProgressView(APIView):
 def _followup_querysets(term_id, employee_id=None):
     """برای هر عنوان: (کل ارجاع‌شده‌ها، ارجاع‌شده‌های انجام‌شده) در کل کارکنان."""
     from class_management.models import ClassSurveyResponse, DropoutExtractFollowUp
+    from class_management.carryover import registered_national_codes
     who = {'assigned_to_id': employee_id} if employee_id else {'assigned_to__isnull': False}
     waiting = NewLead.objects.filter(**who).exclude(status=NewLead.Status.CANCELLED)
     unregistered = UnregisteredStudent.objects.filter(term_id=term_id, **who).exclude(status=UnregisteredStudent.Status.REGISTERED)
     debtors = Debtor.objects.filter(term_id=term_id, **who).exclude(status=Debtor.Status.SETTLED)
-    dropout = DropoutExtractFollowUp.objects.filter(term_id=term_id, **who).exclude(not_coming=True)
+    dropout = DropoutExtractFollowUp.objects.filter(term_id=term_id, **who).exclude(not_coming=True).exclude(
+        national_code__in=registered_national_codes(term_id))
     survey = ClassSurveyResponse.objects.filter(survey_list__term_id=term_id, **who)
     return {
         'waiting-list': (waiting, waiting.filter(Q(followup1_at__isnull=False) | Q(registered_at__isnull=False))),
@@ -2429,7 +2433,8 @@ class EmployeeFollowupRoundView(APIView):
         labels = {
             'unregistered': 'ثبت‌نام‌نکرده‌ها', 'debtors': 'بدهکاران', 'waiting-list': 'لیست انتظار',
             'consecutive-dropouts': 'ریزشی‌های متوالی', 'class-survey': 'نظرسنجی کلاس‌ها',
-            'graduate-information': 'ارسال و دریافت اطلاعات فارغ‌التحصیلان',
+            'graduate-information': 'ارسال و دریافت اطلاعات فارغ‌التحصیلان', 'library': 'پیگیری کتابخانه',
+            'weak-students': 'اخذ لیست دانش‌آموزان ضعیف',
         }
         _delete_followup_notices(labels.get(key, key), employee_ids)
         return Response({'ok': True, 'cleared': cleared})

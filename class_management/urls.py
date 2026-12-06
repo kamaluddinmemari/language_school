@@ -1,5 +1,13 @@
 from django.urls import path
 from .dropout_extract import DropoutExtractParseView, DropoutExtractComputeView, DropoutExtractCommitView, DropoutExtractFollowUpView, DropoutExtractListView, DropoutExtractListRefreshPreviewView, DropoutExtractListRefreshConfirmView, DropoutExtractRegisterOptionsView, DropoutExtractRegisterView, DropoutExtractBulkRegisterPreviewView, DropoutExtractBulkRegisterView, DropoutStatsView, DropoutExtractReferenceView
+from .carryover_confirm import DropoutExtractCarryoverConfirmView
+from .teacher_status import ConfirmSlotTeacherView
+from .weak_students import (
+    WeakStudentListView, WeakStudentSearchView, WeakStudentDetailView, WeakStudentRemoveView,
+    WeakStudentResultView, WeakStudentPlanView, WeakStudentSettingView,
+)
+from .weak_extra import WeakStudentExtraView
+from .weak_students import WeakStudentDeliveryView, WeakStudentParentCallView
 from .teacher_rating import TeacherRatingView, TeacherRatingHistoryView
 from .room_placement import PhysicalRoomsView, AutoPlaceRoomsView, SeatShortageView
 from .graduation_settings import GraduationLevelSettingView, AccessFormConfigView, AccessFormTemplateView
@@ -36,6 +44,7 @@ from .survey import (
 urlpatterns = [
     path('class-management/slots/', ClassSlotListView.as_view(), name='class_slot_list'),
     path('class-management/slots/<int:pk>/', ClassSlotDetailView.as_view(), name='class_slot_detail'),
+    path('class-management/slots/<int:pk>/confirm-teacher/', ConfirmSlotTeacherView.as_view(), name='class_slot_confirm_teacher'),
     path('class-management/slots/<int:pk>/swap-location/', SwapClassLocationView.as_view(), name='class_slot_swap_location'),
     path('class-management/attendance-status/', AttendanceStatusView.as_view(), name='class_attendance_status'),
     path('class-management/term-overview/', TermOverviewView.as_view(), name='class_term_overview'),
@@ -109,6 +118,17 @@ urlpatterns = [
     path('class-management/dropout-extract/register/', DropoutExtractRegisterView.as_view(), name='dropout_extract_register'),
     path('class-management/dropout-extract/bulk-register-preview/', DropoutExtractBulkRegisterPreviewView.as_view(), name='dropout_extract_bulk_register_preview'),
     path('class-management/dropout-extract/bulk-register/', DropoutExtractBulkRegisterView.as_view(), name='dropout_extract_bulk_register'),
+    path('class-management/weak-students/', WeakStudentListView.as_view(), name='weak_students'),
+    path('class-management/weak-students/search/', WeakStudentSearchView.as_view(), name='weak_students_search'),
+    path('class-management/weak-students/plan/', WeakStudentPlanView.as_view(), name='weak_students_plan'),
+    path('class-management/weak-students/settings/', WeakStudentSettingView.as_view(), name='weak_students_settings'),
+    path('class-management/weak-students/<int:pk>/', WeakStudentDetailView.as_view(), name='weak_student_detail'),
+    path('class-management/weak-students/<int:pk>/delivery/', WeakStudentDeliveryView.as_view(), name='weak_student_delivery'),
+    path('class-management/weak-students/<int:pk>/parent-call/', WeakStudentParentCallView.as_view(), name='weak_student_parent_call'),
+    path('class-management/weak-students/<int:pk>/extra/', WeakStudentExtraView.as_view(), name='weak_student_extra'),
+    path('class-management/weak-students/<int:pk>/remove/', WeakStudentRemoveView.as_view(), name='weak_student_remove'),
+    path('class-management/weak-students/<int:pk>/results/', WeakStudentResultView.as_view(), name='weak_student_results'),
+    path('class-management/dropout-extract/carryover-confirm/', DropoutExtractCarryoverConfirmView.as_view(), name='dropout_extract_carryover_confirm'),
     path('class-management/dropout-extract/followups/', DropoutExtractFollowUpView.as_view(), name='dropout_extract_followups'),
     path('class-management/teacher-ratings/history/', TeacherRatingHistoryView.as_view(), name='teacher_rating_history'),
     path('class-management/teacher-ratings/', TeacherRatingView.as_view(), name='teacher_ratings'),

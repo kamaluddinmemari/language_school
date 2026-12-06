@@ -697,6 +697,7 @@ class EmployeeFollowupDeadlineRule(models.Model):
         CLASS_SURVEY = 'class-survey', 'پیگیری نظرسنجی کلاس‌ها'
         GRADUATE_INFORMATION = 'graduate-information', 'ارسال و دریافت اطلاعات فارغ‌التحصیلان'
         LIBRARY = 'library', 'پیگیری کتابخانه'
+        WEAK_STUDENTS = 'weak-students', 'اخذ لیست دانش‌آموزان ضعیف'
 
     term = models.ForeignKey(
         'class_management.Term', on_delete=models.CASCADE,

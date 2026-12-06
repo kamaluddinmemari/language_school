@@ -50,6 +50,7 @@ def _terms():
 
 def _desired():
     from class_management.models import ClassSurveyResponse, DropoutExtractFollowUp
+    from class_management.carryover import registered_national_codes
     from leads.models import Debtor, EmployeeFollowupDeadlineRule, NewLead, UnregisteredStudent
     kinds = EmployeeFollowupDeadlineRule.FollowupType
     labels = dict(kinds.choices)
@@ -66,11 +67,14 @@ def _desired():
         groups += [
             (kinds.UNREGISTERED, term, _counts(UnregisteredStudent.objects.filter(term_id=term.pk).exclude(status=UnregisteredStudent.Status.REGISTERED))),
             (kinds.DEBTORS, term, _counts(Debtor.objects.filter(term_id=term.pk).exclude(status=Debtor.Status.SETTLED))),
-            (kinds.CONSECUTIVE_DROPOUTS, term, _counts(DropoutExtractFollowUp.objects.filter(term_id=term.pk).exclude(not_coming=True))),
+            (kinds.CONSECUTIVE_DROPOUTS, term, _counts(DropoutExtractFollowUp.objects.filter(term_id=term.pk).exclude(not_coming=True).exclude(
+                national_code__in=registered_national_codes(term.pk)))),
             (kinds.CLASS_SURVEY, term, _counts(ClassSurveyResponse.objects.filter(survey_list__term_id=term.pk))),
         ]
         rule = rules.get((term.pk, kinds.GRADUATE_INFORMATION))
         groups.append((kinds.GRADUATE_INFORMATION, term, {user.pk: 0 for user in rule.assigned_employees.all()} if rule else {}))
+        rule = rules.get((term.pk, kinds.WEAK_STUDENTS))
+        groups.append((kinds.WEAK_STUDENTS, term, {user.pk: 0 for user in rule.assigned_employees.all()} if rule else {}))
     names = {user.pk: (user.get_full_name().strip() or user.username)
              for user in User.objects.filter(pk__in={uid for _k, _t, c in groups for uid in c})}
     desired = {}
@@ -83,7 +87,7 @@ def _desired():
         due = rule.resolved_deadline_at() if rule else None
         parts = [f'{names[uid]} ({n} مورد)' if n else names[uid] for uid, n in sorted(counts.items(), key=lambda item: names[item[0]])]
         title = f'پیگیری: {labels[kind]}' + (f' — {term.title}' if term else '')
-        body = ('ارجاع‌شده به: ' if kind != kinds.GRADUATE_INFORMATION.value else 'مسئولان: ') + '، '.join(parts) + '.'
+        body = ('ارجاع‌شده به: ' if kind not in (kinds.GRADUATE_INFORMATION.value, kinds.WEAK_STUDENTS.value) else 'مسئولان: ') + '، '.join(parts) + '.'
         if due:
             body += ' ددلاین مطابق تنظیم بخش «پیگیری موارد توسط کارمندان» است.'
         local_due = timezone.localtime(due) if due else None
@@ -193,7 +197,7 @@ def upcoming_followup_deadline_alerts():
         end_due_local = timezone.localtime(end_due)
         alert_local = timezone.localtime(alert_at)
         employee_list = list(rule.assigned_employees.all())
-        if rule.followup_type == EmployeeFollowupDeadlineRule.FollowupType.LIBRARY and not employee_list:
+        if rule.followup_type in (EmployeeFollowupDeadlineRule.FollowupType.LIBRARY, EmployeeFollowupDeadlineRule.FollowupType.WEAK_STUDENTS) and not employee_list:
             # پیگیری کتابخانه باید حتماً به کارمند ارجاع شود؛ هرگز به همهٔ کارکنان نشت نکند.
             continue
         if not employee_list:

@@ -72,12 +72,12 @@ class ClassSlotSerializer(serializers.ModelSerializer):
         model = ClassSlot
         fields = [
             'id', 'number', 'term', 'term_title', 'title', 'day_type', 'day_type_display', 'gender', 'gender_display',
-            'capacity', 'teacher_name', 'previous_teacher_name', 'time_slot', 'schedule_kind', 'schedule_days', 'schedule_days_display', 'delivery_pattern', 'delivery_pattern_display', 'rotation_group', 'notes', 'is_three_day', 'is_online', 'meeting_link',
+            'capacity', 'teacher_name', 'teacher_confirmed', 'previous_teacher_name', 'time_slot', 'schedule_kind', 'schedule_days', 'schedule_days_display', 'delivery_pattern', 'delivery_pattern_display', 'rotation_group', 'notes', 'is_three_day', 'is_online', 'meeting_link',
             'assigned_level', 'current_count', 'capacity_status', 'seats_left', 'surplus',
             'real_enrolled_count', 'real_capacity_status', 'real_seats_left', 'real_surplus',
             'updated_at', 'updated_at_jalali', 'carried_from_slot', 'has_completed_level_test_placement',
         ]
-        read_only_fields = ['updated_at']
+        read_only_fields = ['updated_at', 'teacher_confirmed']
 
     def get_term_title(self, obj):
         return obj.term.title if obj.term_id else ''

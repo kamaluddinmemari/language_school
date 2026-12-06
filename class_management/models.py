@@ -359,6 +359,7 @@ class ClassSlot(models.Model):
 
     capacity = models.PositiveIntegerField(default=10)
     teacher_name = models.CharField(max_length=150, blank=True)
+    teacher_confirmed = models.BooleanField(default=False, help_text='استاد این کلاس برای این ترم قطعی تأیید شده است')
     previous_teacher_name = models.CharField(max_length=150, blank=True, help_text='نام استاد کلاس متناظر در ترم قبل برای نمایش راهنما')
     carried_from_slot = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='next_term_copies', help_text='کلاس مبدأ هنگام انتقال به ترم بعد')
     carry_students_from_source = models.BooleanField(default=True, help_text='آیا زبان‌آموزان کلاس مبدأ به این کلاس منتقل شوند')
@@ -1263,3 +1264,95 @@ class AccessFormConfig(models.Model):
     fixed_cells = models.JSONField(default=list, blank=True)  # [{label,cell,value}]
     letter_template = models.TextField(blank=True, default='')
     updated_at = models.DateTimeField(auto_now=True)
+
+
+class WeakStudentSetting(models.Model):
+    """تنظیم سراسری «دانش‌آموزان ضعیف»: حد ابتدایی پیش‌فرض و حد مطلوبی که با رسیدن به آن از لیست خارج می‌شوند."""
+    start_score = models.PositiveSmallIntegerField(default=40, help_text='حد ابتدایی پیش‌فرض پیشرفت (۰ تا ۱۰۰)')
+    target_score = models.PositiveSmallIntegerField(default=70, help_text='حد مطلوب از پیش تعریف‌شده (۰ تا ۱۰۰)')
+    updated_at = models.DateTimeField(auto_now=True)
+
+    @classmethod
+    def get(cls):
+        return cls.objects.order_by('id').first() or cls.objects.create()
+
+
+class WeakStudent(models.Model):
+    """سابقهٔ «دانش‌آموز ضعیف» یک نفر در یک ترم. ردیف‌های حذف‌شده همان بایگانی دانش‌آموزان ضعیف‌اند."""
+
+    class Status(models.TextChoices):
+        ACTIVE = 'active', 'ضعیف (در لیست)'
+        CARRIED = 'carried', 'منتقل‌شده به ترم بعد'
+        REMOVED = 'removed', 'خارج‌شده (بایگانی)'
+
+    student = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='weak_records')
+    term = models.ForeignKey(Term, on_delete=models.CASCADE, related_name='weak_students')
+    class_slot = models.ForeignKey(ClassSlot, on_delete=models.SET_NULL, null=True, blank=True, related_name='weak_students')
+    level = models.CharField(max_length=20, blank=True, default='')
+    start_score = models.PositiveSmallIntegerField(default=40)
+    target_score = models.PositiveSmallIntegerField(default=70)
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.ACTIVE)
+    removal_reason = models.CharField(max_length=20, blank=True, default='', help_text='target_reached / manual')
+    note = models.TextField(blank=True, default='')
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+    removed_at = models.DateTimeField(null=True, blank=True)
+    # ثبت در کلاس ورکشاپ/خصوصی (اختیاری)
+    plan_sessions = models.PositiveSmallIntegerField(default=15, help_text='مدل برگهٔ تمرین: ۸ یا ۱۵ جلسه‌ای')
+    extra_kind = models.CharField(max_length=10, blank=True, default='', help_text='workshop / private')
+    extra_online = models.BooleanField(default=False)
+    extra_sessions = models.PositiveSmallIntegerField(default=0)
+    extra_price = models.PositiveIntegerField(null=True, blank=True)
+    extra_group_session = models.ForeignKey('group_classes.GroupSession', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+
+    class Meta:
+        ordering = ['-created_at']
+        constraints = [
+            models.UniqueConstraint(fields=['student', 'term'], condition=models.Q(status='active'), name='unique_active_weak_student_term'),
+        ]
+
+
+class WeakStudentSession(models.Model):
+    """نتیجهٔ یک جلسه (۱ تا ۱۵) که استاد اعلام کرده است."""
+    weak = models.ForeignKey(WeakStudent, on_delete=models.CASCADE, related_name='sessions')
+    session_no = models.PositiveSmallIntegerField()
+    score = models.PositiveSmallIntegerField(help_text='ارزیابی استاد از ۰ تا ۱۰۰')
+    exercises_done = models.BooleanField(default=False)
+    note = models.CharField(max_length=300, blank=True, default='')
+    quiz1_done = models.BooleanField(default=False)
+    quiz1_score = models.PositiveSmallIntegerField(null=True, blank=True)
+    quiz2_done = models.BooleanField(default=False)
+    quiz2_score = models.PositiveSmallIntegerField(null=True, blank=True)
+    recorded_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['session_no']
+        constraints = [models.UniqueConstraint(fields=['weak', 'session_no'], name='unique_weak_session')]
+
+
+class WeakStudentDelivery(models.Model):
+    """وضعیت تحویل تکلیف جلسهٔ مشخص به کانتر (برای هر جلسه یک رکورد؛ جلسهٔ جدید = بدون رکورد = ریست)."""
+    class Status(models.TextChoices):
+        DELIVERED = 'delivered', 'تحویل شد'
+        NOT_DELIVERED = 'not_delivered', 'تحویل نشد'
+
+    weak = models.ForeignKey(WeakStudent, on_delete=models.CASCADE, related_name='deliveries')
+    session_no = models.PositiveSmallIntegerField()
+    status = models.CharField(max_length=15, choices=Status.choices)
+    recorded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    recorded_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['session_no']
+        constraints = [models.UniqueConstraint(fields=['weak', 'session_no'], name='unique_weak_delivery_session')]
+
+
+class WeakStudentParentCall(models.Model):
+    """ثبت خودکار تاریخ و ساعت تماس با والدین بعد از «تحویل نشد»."""
+    weak = models.ForeignKey(WeakStudent, on_delete=models.CASCADE, related_name='calls')
+    session_no = models.PositiveSmallIntegerField()
+    called_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    called_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['called_at']

@@ -21,6 +21,8 @@ if ($config.frequency -eq 'weekly') {
         if ($candidate -gt $now) { $candidate.AddDays(-1) } else { $candidate }
     } | Sort-Object | Select-Object -Last 1
 }
+$isCatchUp = $now -gt $slot.AddMinutes(10)
+$catchUpReason = if ($isCatchUp) { "اجرای جبرانی نوبت $($slot.ToString('yyyy-MM-dd HH:mm'))؛ علت: نوبت برنامه‌ریزی‌شده در ساعت مقرر انجام نشده بود (احتمالاً خاموش یا در دسترس نبودن سیستم)." } else { '' }
 $projectRoot = [string]$config.project_root
 $progressDir = Join-Path (Split-Path $projectRoot -Parent) '.system_backup_jobs'
 New-Item -ItemType Directory -Path $progressDir -Force | Out-Null
@@ -48,7 +50,8 @@ function Write-History([string]$State, [string]$Message, [string]$ErrorText = ''
 }
 # هر خطای متوقف‌کننده (فلش جدا، نبود Python و ...) در تاریخچه ثبت می‌شود.
 trap {
-    Write-History 'failed' 'بکاپ خودکار انجام نشد.' ($_ | Out-String)
+    $failureMessage = if ($isCatchUp) { "بکاپ جبرانی ناموفق ماند. $catchUpReason" } else { 'بکاپ خودکار انجام نشد.' }
+    Write-History 'failed' $failureMessage ($_ | Out-String)
     break
 }
 $stateFile = Join-Path $localLogDir 'last-success.txt'
@@ -80,6 +83,7 @@ if ($pythonPath -and (Test-Path -LiteralPath $pythonPath -PathType Leaf)) { $pyt
 if (-not $pythonExe) { $pythonCommand = Get-Command python -ErrorAction SilentlyContinue; if ($pythonCommand) { $pythonExe = $pythonCommand.Source } }
 if (-not $pythonExe) { $launcher = Get-Command py -ErrorAction SilentlyContinue }
 if (-not $pythonExe -and -not $launcher) { Write-BackupLog 'ERROR: Python 3 پیدا نشد.'; throw 'Python 3 پیدا نشد.' }
+if ($isCatchUp) { Write-BackupLog $catchUpReason }
 Write-BackupLog "شروع بکاپ زمان‌بندی‌شده ($mode) به مقصد $destination"
 # اگر اجرای قبلی وسط کار قطع شده (خاموشی سیستم و ...) همین‌جا ثبت می‌شود.
 $previous = $null
@@ -105,16 +109,20 @@ $ErrorActionPreference = 'Continue'
 $exitCode = $LASTEXITCODE
 $result = $null
 try { $result = Get-Content -LiteralPath $progressFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json } catch { }
-if ($exitCode -eq 0) { Write-History 'completed' 'بکاپ خودکار با موفقیت کامل شد.' '' $result 0 }
+if ($exitCode -eq 0) {
+    $successMessage = if ($isCatchUp) { "بکاپ خودکار جبرانی با موفقیت کامل شد. $catchUpReason" } else { 'بکاپ خودکار با موفقیت کامل شد.' }
+    Write-History 'completed' $successMessage '' $result 0
+}
 else {
     if ($lastStep) { $details.Add("آخرین مرحلهٔ ثبت‌شده: $lastStep") }
     $failState = if ($result.state -eq 'cancelled') { 'cancelled' } else { 'failed' }
     $reason = if ($result.error) { [string]$result.error } else { "کد خروج $exitCode" }
-    Write-History $failState 'بکاپ خودکار ناموفق بود.' $reason $result $exitCode
+    $failureMessage = if ($isCatchUp) { "بکاپ خودکار جبرانی ناموفق بود. $catchUpReason" } else { 'بکاپ خودکار ناموفق بود.' }
+    Write-History $failState $failureMessage $reason $result $exitCode
 }
 if ($exitCode -eq 0) {
     Set-Content -LiteralPath $stateFile -Value ($now.ToString('s', [Globalization.CultureInfo]::InvariantCulture)) -Encoding ASCII
-    Write-BackupLog 'بکاپ زمان‌بندی‌شده با موفقیت تمام شد.'
+    Write-BackupLog $(if ($isCatchUp) { "بکاپ زمان‌بندی‌شده با اجرای جبرانی موفق شد؛ علت: نوبت قبلی در $($slot.ToString('yyyy-MM-dd HH:mm')) اجرا نشده بود." } else { 'بکاپ زمان‌بندی‌شده با موفقیت تمام شد.' })
 }
 else { Write-BackupLog "ERROR: بکاپ ناموفق بود؛ کد خروج $exitCode" }
 exit $exitCode

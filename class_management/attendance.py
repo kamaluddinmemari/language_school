@@ -237,6 +237,8 @@ def roster_attendance_payload(slot, session_count=DEFAULT_SESSION_COUNT):
         for row in attendance_rows:
             attendance_by_student.setdefault(row.student_id, {})[(row.date.isoformat(), row.session_in_day)] = row
 
+    from .models import WeakStudent
+    weak_ids = set(WeakStudent.objects.filter(class_slot=slot, status='active').values_list('student_id', flat=True))
     roster = []
     roster_student_ids = set()
     for enrollment in enrolled:
@@ -257,6 +259,7 @@ def roster_attendance_payload(slot, session_count=DEFAULT_SESSION_COUNT):
             })
         roster.append({
             'student_id': student.id,
+            'is_weak': student.id in weak_ids,
             'student_name': student.get_full_name().strip(),
             'student_national_code': getattr(student, 'national_code', '') or '',
             'student_phone': getattr(student, 'phone', '') or '',

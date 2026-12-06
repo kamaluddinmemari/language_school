@@ -58,6 +58,7 @@ class MonthlyPayrollSerializer(serializers.ModelSerializer):
     automatic_absence_days = serializers.ReadOnlyField()
     work_adjustment_explanation = serializers.ReadOnlyField()
     monthly_work_adjustment_deduction = serializers.ReadOnlyField()
+    excess_daily_leave_deduction_this_month = serializers.ReadOnlyField()
     annual_shortfall_hours_this_year = serializers.ReadOnlyField()
     annual_work_adjustment_deduction_this_year = serializers.ReadOnlyField()
     annual_seniority_after_work_adjustment = serializers.ReadOnlyField()
@@ -87,7 +88,7 @@ class MonthlyPayrollSerializer(serializers.ModelSerializer):
             'id', 'user', 'user_full_name', 'jalali_year', 'jalali_month', 'jalali_label',
             'marital_status_display', 'children_count',
             'worked_hours', 'auto_worked_hours', 'effective_worked_hours', 'minimum_monthly_hours', 'automatic_shortfall_hours', 'automatic_overtime_hours',
-            'effective_undertime_hours', 'effective_overtime_hours', 'automatic_absence_days', 'work_adjustment_explanation', 'monthly_work_adjustment_deduction', 'annual_shortfall_hours_this_year', 'annual_work_adjustment_deduction_this_year', 'annual_seniority_after_work_adjustment', 'annual_eidi_base_this_year', 'annual_eidi_after_work_adjustment',
+            'effective_undertime_hours', 'effective_overtime_hours', 'automatic_absence_days', 'work_adjustment_explanation', 'monthly_work_adjustment_deduction', 'excess_daily_leave_deduction_this_month', 'annual_shortfall_hours_this_year', 'annual_work_adjustment_deduction_this_year', 'annual_seniority_after_work_adjustment', 'annual_eidi_base_this_year', 'annual_eidi_after_work_adjustment',
             'insurance_days', 'absence_days', 'absence_hours', 'undertime_hours',
             'overtime_hours', 'bonus_amount', 'extra_payment', 'notes',
             'days_in_month', 'standard_monthly_hours_this_month',

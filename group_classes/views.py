@@ -45,10 +45,16 @@ class GroupSessionListCreateView(APIView):
         elif user.role in User.TEACHER_LIKE_ROLES:
             qs = GroupSession.objects.filter(Q(assigned_teachers=user) | Q(teacher=user)).distinct()
         else:
-            qs = GroupSession.objects.filter(Q(status=GroupSession.Status.OPEN) | Q(participants__student=user)).distinct()
+            qs = GroupSession.objects.filter(
+                Q(status=GroupSession.Status.OPEN, session_type__in=[GroupSession.SessionType.WORKSHOP, GroupSession.SessionType.PRIVATE_GROUP])
+                | Q(participants__student=user)
+            ).distinct()
         qs = qs.order_by('-created_at')
+        sessions = list(qs)
+        for group_session in sessions:
+            ensure_meetings(group_session)
         serializer_cls = _serializer_for(request)
-        return Response(serializer_cls(qs, many=True, context={'request': request}).data)
+        return Response(serializer_cls(sessions, many=True, context={'request': request}).data)
 
     def post(self, request):
         if not can_edit_menu(request.user, 'group-classes'):
@@ -56,6 +62,7 @@ class GroupSessionListCreateView(APIView):
         serializer = GroupSessionCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         group_session = serializer.save(created_by=request.user)
+        ensure_meetings(group_session)
         return Response(GroupSessionAdminSerializer(group_session, context={'request': request}).data, status=status.HTTP_201_CREATED)
 
 
@@ -73,7 +80,10 @@ class GroupSessionDetailView(APIView):
         elif user.role in User.TEACHER_LIKE_ROLES:
             qs = GroupSession.objects.filter(Q(assigned_teachers=user) | Q(teacher=user)).distinct()
         else:
-            qs = GroupSession.objects.filter(Q(status=GroupSession.Status.OPEN) | Q(participants__student=user)).distinct()
+            qs = GroupSession.objects.filter(
+                Q(status=GroupSession.Status.OPEN, session_type__in=[GroupSession.SessionType.WORKSHOP, GroupSession.SessionType.PRIVATE_GROUP])
+                | Q(participants__student=user)
+            ).distinct()
         return qs.get(pk=pk)
 
     def get(self, request, pk):
@@ -94,6 +104,8 @@ class GroupSessionDetailView(APIView):
         serializer = GroupSessionAdminSerializer(group_session, data=request.data, partial=True, context={'request': request})
         serializer.is_valid(raise_exception=True)
         serializer.save()
+        from class_management.weak_extra import sync_weak_students_from_group_session
+        sync_weak_students_from_group_session(group_session)
         return Response(serializer.data)
 
     def delete(self, request, pk):
@@ -103,6 +115,8 @@ class GroupSessionDetailView(APIView):
             group_session = GroupSession.objects.get(pk=pk)
         except GroupSession.DoesNotExist:
             return Response({'error': 'جلسه پیدا نشد'}, status=status.HTTP_404_NOT_FOUND)
+        from class_management.weak_extra import unlink_weak_students_from_deleted_group_session
+        unlink_weak_students_from_deleted_group_session(group_session)
         group_session.delete()
         return Response({'message': 'حذف شد'})
 
@@ -121,6 +135,9 @@ class JoinGroupSessionView(APIView):
 
         user = request.user
         is_staff = user.role in ('admin', 'evaluator', 'office')
+
+        if not is_staff and group_session.session_type == GroupSession.SessionType.MAKEUP:
+            return Response({'error': 'ثبت‌نام در کلاس جبرانی فقط از طریق آموزشگاه انجام می‌شود'}, status=status.HTTP_403_FORBIDDEN)
 
         # مدیر/مسئول آموزش می‌توانند در هر وضعیتی (حتی بعد از بسته‌شدن ثبت‌نام یا تایید نهایی) نفر
         # اضافه کنند — چون ممکن است بعد از شروع دوره هم لازم باشد کسی به کلاس اضافه شود.
@@ -215,6 +232,8 @@ class LeaveGroupSessionView(APIView):
                 return Response({'error': 'student_id لازم است'}, status=status.HTTP_400_BAD_REQUEST)
             participant_qs = GroupSessionParticipant.objects.filter(group_session=group_session, student_id=student_id)
         elif user.role == 'student':
+            if group_session.session_type == GroupSession.SessionType.MAKEUP:
+                return Response({'error': 'لغو کلاس جبرانی از طریق آموزشگاه انجام می‌شود'}, status=status.HTTP_403_FORBIDDEN)
             if group_session.status != GroupSession.Status.OPEN:
                 return Response({'error': 'دیگر امکان انصراف نیست، با کانتر تماس بگیرید'}, status=status.HTTP_400_BAD_REQUEST)
             participant_qs = GroupSessionParticipant.objects.filter(group_session=group_session, student=user)

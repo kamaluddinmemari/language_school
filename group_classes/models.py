@@ -26,14 +26,14 @@ class GroupPriceSetting(models.Model):
 class GroupSession(models.Model):
     """
     یک «جلسه»/دوره‌ی گروهی که مدیر می‌سازد و چند نفر (از وب یا اپ) به آن ملحق می‌شوند.
-    دو نوع: ورکشاپ (قیمت ثابت هرنفر، قابل ویرایش، می‌تواند رایگان باشد) و خصوصی گروهی
-    (قیمت پلکانی بر اساس تعداد نهایی نفرات، از GroupPriceSetting خوانده می‌شود).
+    ورکشاپ (قیمت ثابت هرنفر)، خصوصی گروهی (قیمت پلکانی از تنظیمات)، و جبرانی (رایگان).
     چرخه‌ی وضعیت مثل فاز ۱ است: باز برای ثبت‌نام → ارجاع به استاد → تایید نهایی → مختومه.
     """
 
     class SessionType(models.TextChoices):
         WORKSHOP = 'workshop', 'ورکشاپ'
         PRIVATE_GROUP = 'private_group', 'خصوصی گروهی'
+        MAKEUP = 'makeup', 'جبرانی'
 
     class Status(models.TextChoices):
         OPEN = 'open', 'باز برای ثبت‌نام'
@@ -108,7 +108,9 @@ class GroupSession(models.Model):
         return max(self.capacity - self.participant_count, 0)
 
     def get_price_per_session_amount(self):
-        """قیمت هرنفر برای یک جلسه — اگر تنظیم اختصاصی شده باشد همان، وگرنه قیمت کل هرنفر تقسیم بر تعداد جلسات"""
+        """قیمت هرنفر برای یک جلسه — اگر تنظیم اختصاصی شده باشد همان، وگرنه قیمت کل تقسیم بر تعداد جلسات"""
+        if self.session_type == self.SessionType.MAKEUP:
+            return 0
         if self.price_per_session is not None:
             return self.price_per_session
         if self.session_count:
@@ -120,8 +122,10 @@ class GroupSession(models.Model):
         قیمت نهایی هرنفر برای کل دوره.
         اگر `price_per_session` تنظیم شده باشد (قابلیت تنظیم مجزا برای هر ورکشاپ/کلاس گروهی)،
         قیمت کل = قیمت هر جلسه × تعداد جلسات. در غیر این صورت رفتار قبلی حفظ می‌شود:
-        برای ورکشاپ مستقیم از خود جلسه، برای خصوصی گروهی پلکانی از تنظیمات مشترک.
+        برای ورکشاپ مستقیم از خود جلسه، برای خصوصی گروهی پلکانی از تنظیمات مشترک؛ جبرانی رایگان است.
         """
+        if self.session_type == self.SessionType.MAKEUP:
+            return 0
         if self.price_per_session is not None:
             return self.price_per_session * self.session_count
         if self.session_type == self.SessionType.WORKSHOP:
@@ -166,9 +170,17 @@ class GroupSessionParticipant(models.Model):
         PAID = 'paid', 'پرداخت شده'
         PENDING = 'pending', 'در انتظار تایید'
 
+    class PaymentMethod(models.TextChoices):
+        CASH = 'cash', 'نقدی'
+        CARD_TO_CARD = 'card_to_card', 'کارت به کارت'
+        POS = 'pos', 'پوز'
+
     group_session = models.ForeignKey(GroupSession, on_delete=models.CASCADE, related_name='participants')
     student = models.ForeignKey(User, on_delete=models.CASCADE, related_name='group_session_participations', limit_choices_to={'role': 'student'})
     payment_status = models.CharField(max_length=10, choices=PaymentStatus.choices, default=PaymentStatus.UNPAID)
+    payment_method = models.CharField(max_length=20, choices=PaymentMethod.choices, blank=True)
+    payment_reference = models.CharField(max_length=100, blank=True)
+    payment_confirmed_at = models.DateTimeField(null=True, blank=True)
     receipt = models.ImageField(upload_to='group_receipts/', null=True, blank=True)
     satisfaction = models.IntegerField(null=True, blank=True, validators=[MinValueValidator(1), MaxValueValidator(5)])
     satisfaction_text = models.TextField(blank=True)

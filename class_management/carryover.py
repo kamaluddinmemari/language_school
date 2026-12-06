@@ -48,6 +48,15 @@ def _find_awaiting_debtors(student, term_id):
     )
 
 
+def registered_national_codes(term_id):
+    """کد ملیِ افرادی که در این ترم ثبت‌نام قطعی دارند (برای خارج‌کردن از شمارش پیگیری‌ها)."""
+    return ClassSlotEnrollment.objects.filter(
+        class_slot__term_id=term_id, payment_verified=True, student__national_code__isnull=False,
+    ).exclude(is_carryover=True, carryover_confirmed=False).exclude(
+        student__national_code='',
+    ).values_list('student__national_code', flat=True)
+
+
 def create_awaiting_debtor(student, target_slot, source_term, user=None):
     """ثبت دانش‌آموزِ منتقل‌شده در بدهکارانِ ترم جدید؛ در صورت وجود قبلی، فقط علامت‌گذاری می‌شود."""
     from leads.models import Debtor, build_identity_key

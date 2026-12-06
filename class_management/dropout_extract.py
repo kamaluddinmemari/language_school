@@ -594,7 +594,8 @@ class DropoutExtractListView(APIView):
                 return Response({'error': 'لیست پیدا نشد'}, status=status.HTTP_404_NOT_FOUND)
             # لیست بازشده هم یکتا و زنده است؛ کد ملی‌های تکراری یکی می‌شوند.
             from .dropout_reference import reference_rows
-            rows = reference_rows(saved)
+            from .teacher_status import apply_teacher_labels
+            rows = apply_teacher_labels(saved, reference_rows(saved))
             return Response({
                 'id': saved.id, 'name': saved.name, 'mode': saved.mode, 'term_id': saved.term_id,
                 'meta': saved.meta, 'rows': rows, 'created_at': saved.created_at.isoformat(),
@@ -808,6 +809,14 @@ def _saved_list_refresh_candidates(saved, a_source_override=None, a_rows_overrid
         row for row in fresh_rows
         if row.get('key') not in existing_keys and _valid_code(row.get('national_code')) not in existing_codes
     ]
+    matched_waiting = []
+    manual_additions = []
+    manual_levels = []
+    manual_classes = []
+    if mode == 'carryover' and b_source == 'excel':
+        matched_waiting, manual_additions, manual_levels, manual_classes = _carryover_excel_matches(saved, b_rows)
+        # در لیست انتقالی، فایل اکسل مقصد نشانهٔ ثبت‌نامِ افراد همین لیست است، نه فهرستِ افراد تازه برای افزودن.
+        additions = []
     # ردیف‌های قبلی حذف نمی‌شوند؛ وضعیت ثبت‌نام آن‌ها از ثبت‌نام واقعی ترم مقصد
     # خوانده می‌شود و در رابط به‌صورت خاکستری و قفل‌شده نمایش داده خواهد شد.
     from .carryover import list_registration_status
@@ -820,10 +829,256 @@ def _saved_list_refresh_candidates(saved, a_source_override=None, a_rows_overrid
         'target_term': {'id': destination.id, 'title': destination.title},
         'source_count': len(a_rows), 'target_count': len(b_rows),
         'existing_count': len(existing_rows), 'additions': additions,
+        'matched_waiting': matched_waiting,
+        'manual_additions': manual_additions,
+        'manual_levels': manual_levels, 'manual_classes': manual_classes,
         'registration_statuses': registration_statuses, 'registered_count': registered_count,
         'comparison_rows': comparison_rows,
         'skipped_no_national_code': skipped,
     }, ''
+
+
+def _carryover_excel_matches(saved, excel_rows):
+    """انتقالی‌های منتظر را برای ثبت مستقیم و افراد تازه را جداگانه برای ثبت دستی پیدا می‌کند."""
+    from django.contrib.auth import get_user_model
+    from django.db.models import Q
+    from .carryover import list_registration_status
+    from .teacher_status import teacher_status
+
+    def phone_key(value):
+        phone = _digits(value)
+        if len(phone) == 10 and phone.startswith('9'):
+            phone = '0' + phone
+        return phone if len(phone) == 11 else ''
+
+    def name_key(first, last):
+        value = f'{first or ""} {last or ""}'.replace('ي', 'ی').replace('ك', 'ک').replace('\u200c', ' ').casefold()
+        return re.sub(r'\s+', ' ', value).strip()
+
+    saved_rows = [row for row in (saved.rows or []) if isinstance(row, dict)]
+    by_code, by_phone = {}, {}
+    for row in saved_rows:
+        code = _valid_code(row.get('national_code') or row.get('key'))
+        phone = phone_key(row.get('phone'))
+        if code:
+            by_code.setdefault(code, row)
+        if phone:
+            by_phone.setdefault(phone, []).append(row)
+
+    matches, seen, manual_candidates = [], set(), []
+    manual_codes, manual_identities = set(), set()
+    for imported in excel_rows:
+        code = _valid_code(imported.get('national_code'))
+        phone = phone_key(imported.get('phone'))
+        row = by_code.get(code) if code else None
+        if not row and phone:
+            incoming_name = name_key(imported.get('first_name'), imported.get('last_name'))
+            phone_candidates = by_phone.get(phone, [])
+            named_candidates = [
+                candidate for candidate in phone_candidates
+                if incoming_name and incoming_name == name_key(candidate.get('first_name'), candidate.get('last_name'))
+                and (not code or not _valid_code(candidate.get('national_code') or candidate.get('key')) or code == _valid_code(candidate.get('national_code') or candidate.get('key')))
+            ]
+            if len(named_candidates) == 1:
+                row = named_candidates[0]
+        if row:
+            if str(row.get('key') or '') in seen:
+                continue
+            seen.add(str(row.get('key') or ''))
+            matches.append(row)
+            continue
+        first = str(imported.get('first_name') or '').strip()
+        last = str(imported.get('last_name') or '').strip()
+        if not (first or last) or not (code or phone):
+            continue
+        normalized_name = name_key(first, last)
+        identity = ('code', code) if code else ('phone_name', phone, normalized_name)
+        if (code and code in manual_codes) or identity in manual_identities:
+            continue
+        if code:
+            manual_codes.add(code)
+        manual_identities.add(identity)
+        key = code or f'P{phone}:{normalized_name}'
+        manual_candidates.append({
+            'key': key, 'row_number': imported.get('_row_number') or key,
+            'student_id': None, 'first_name': first, 'last_name': last,
+            'national_code': code, 'phone': phone,
+            'level': '', 'unverified_excel_level': str(imported.get('level') or imported.get('level_fallback') or '').strip(),
+            'day': '', 'time_slot': '', 'teacher': '', 'class_number': None,
+            'last_term_id': saved.source_term_id, 'last_term_title': saved.source_term.title if saved.source_term_id else '',
+        })
+
+    statuses = list_registration_status(saved)
+    matches = [row for row in matches if statuses.get(row.get('key')) == 'منتظر ثبت‌نام']
+    lookup_rows = matches + manual_candidates
+    if not lookup_rows:
+        return [], [], [], []
+
+    User = get_user_model()
+    ids = {row.get('student_id') for row in lookup_rows if row.get('student_id')}
+    codes = {_valid_code(row.get('national_code')) for row in lookup_rows}
+    codes.discard('')
+    phones = {phone_key(row.get('phone')) for row in lookup_rows}
+    phones.discard('')
+    query = Q(pk__in=ids)
+    if codes:
+        query |= Q(national_code__in=codes)
+    if phones:
+        query |= Q(phone__in=phones)
+    students = list(User.objects.filter(role='student').filter(query))
+    by_id = {student.pk: student for student in students}
+    by_code = {_valid_code(student.national_code): student for student in students if _valid_code(student.national_code)}
+    by_phone = {}
+    for student in students:
+        phone = phone_key(student.phone)
+        if phone:
+            by_phone.setdefault(phone, []).append(student)
+    student_for_row = {}
+    for row in lookup_rows:
+        student = by_id.get(row.get('student_id')) or by_code.get(_valid_code(row.get('national_code')))
+        if not student:
+            incoming_name = name_key(row.get('first_name'), row.get('last_name'))
+            phone_candidates = by_phone.get(phone_key(row.get('phone')), [])
+            named_candidates = [candidate for candidate in phone_candidates if name_key(candidate.first_name, candidate.last_name) == incoming_name]
+            if incoming_name and len(named_candidates) == 1:
+                student = named_candidates[0]
+        if student:
+            student_for_row[row.get('key')] = student
+    student_ids = {student.pk for student in student_for_row.values()}
+    gray_by_student = {}
+    for enrollment in gray_enrollments_for_ids(student_ids, saved.term_id):
+        gray_by_student.setdefault(enrollment.student_id, []).append(enrollment)
+
+    result = []
+    for row in matches:
+        student = student_for_row.get(row.get('key'))
+        if not student:
+            continue
+        gray = next(iter(gray_by_student.get(student.pk, [])), None)
+        if not gray:
+            continue
+        result.append({
+            'key': row.get('key'), 'student_id': student.pk, 'class_slot_id': gray.class_slot_id,
+            'first_name': row.get('first_name') or student.first_name or '',
+            'last_name': row.get('last_name') or student.last_name or '',
+            'national_code': _valid_code(row.get('national_code') or student.national_code),
+            'phone': row.get('phone') or student.phone or '', 'level': gray.class_slot.assigned_level or row.get('level') or '',
+            'class_number': gray.class_slot.number, 'day': gray.class_slot.day_type_display or '',
+            'time_slot': gray.class_slot.time_slot or '', 'teacher': teacher_status(gray.class_slot)['label'],
+        })
+    # افراد تازه‌ای که در سامانه از قبل پروندهٔ کلاس ترم مقصد دارند دوباره برای ثبت دستی پیشنهاد نمی‌شوند.
+    candidate_ids = {student_for_row[row['key']].pk for row in manual_candidates if row['key'] in student_for_row}
+    enrolled_ids = set(ClassSlotEnrollment.objects.filter(
+        student_id__in=candidate_ids, class_slot__term_id=saved.term_id,
+    ).values_list('student_id', flat=True)) if candidate_ids else set()
+    manual_result = []
+    for row in manual_candidates:
+        student = student_for_row.get(row['key'])
+        if student and student.pk in enrolled_ids:
+            continue
+        if student:
+            row['student_id'] = student.pk
+        manual_result.append(row)
+
+    manual_levels, manual_classes = [], []
+    if manual_result:
+        from level_tests.models import LevelTest, StandardLevel
+        from leads.views import _register_class_options
+
+        manual_levels = list(StandardLevel.objects.order_by('age_group', 'order', 'code').values_list('code', flat=True))
+        _level, manual_classes = _register_class_options(saved.term_id, None, '', [], '')
+        manual_classes_by_id = {str(item.get('id')): item for item in manual_classes}
+
+        def canonical_level(value):
+            return re.sub(r'[\s_-]+', '', str(value or '')).casefold()
+
+        def class_gender_matches(class_item, student):
+            gender = str(getattr(student, 'gender', '') or '')
+            class_gender = str(class_item.get('gender') or 'mixed')
+            if not gender or class_gender == 'mixed':
+                return True
+            return (class_gender == 'girls' and gender == 'female') or (class_gender == 'boys' and gender == 'male')
+
+        def available_seats(class_item):
+            try:
+                return int(class_item.get('real_seats_left', class_item.get('seats_left')))
+            except (TypeError, ValueError):
+                return -1
+
+        codes = {_valid_code(row.get('national_code')) for row in manual_result} - {''}
+        phones = {phone_key(row.get('phone')) for row in manual_result} - {''}
+        ids = {row.get('student_id') for row in manual_result if row.get('student_id')}
+        test_query = Q(pk__in=[])
+        if ids:
+            test_query |= Q(student_id__in=ids)
+        if codes:
+            test_query |= Q(national_code__in=codes)
+        if phones:
+            test_query |= Q(phone__in=phones)
+        tests = list(LevelTest.objects.filter(
+            status=LevelTest.Status.COMPLETED,
+        ).filter(test_query).select_related('assigned_class_slot').order_by('-updated_at', '-id')) if (ids or codes or phones) else []
+        for row in manual_result:
+            student = student_for_row.get(row['key'])
+            code = _valid_code(row.get('national_code'))
+            phone = phone_key(row.get('phone'))
+            person_name = name_key(row.get('first_name'), row.get('last_name'))
+            matched_tests = []
+            for test in tests:
+                same_student = bool(student and test.student_id == student.pk)
+                same_code = bool(code and _valid_code(test.national_code) == code)
+                same_phone_and_name = bool(phone and phone_key(test.phone) == phone and person_name and name_key(test.first_name, test.last_name) == person_name)
+                if same_student or same_code or same_phone_and_name:
+                    priority = 3 if same_student else 2 if same_code else 1
+                    matched_tests.append((priority, test))
+            if matched_tests:
+                _priority, test = max(matched_tests, key=lambda pair: (pair[0], pair[1].updated_at.timestamp() if pair[1].updated_at else 0, pair[1].id))
+                row['placement_level'] = str(test.level or getattr(test.assigned_class_slot, 'assigned_level', '') or '').strip()
+                row['placement_test_id'] = test.pk
+                row['placement_test_date'] = test.updated_at.isoformat() if test.updated_at else ''
+                slot = test.assigned_class_slot
+                suggested_class = manual_classes_by_id.get(str(slot.pk)) if (
+                    row['placement_level'] and slot and slot.term_id == saved.term_id
+                    and canonical_level(slot.assigned_level) == canonical_level(row['placement_level'])
+                ) else None
+                if suggested_class and not class_gender_matches(suggested_class, student):
+                    suggested_class = None
+                if not suggested_class:
+                    same_level_classes = [
+                        item for item in manual_classes
+                        if row['placement_level'] and canonical_level(item.get('assigned_level')) == canonical_level(row['placement_level'])
+                        and class_gender_matches(item, student)
+                    ]
+                    if same_level_classes:
+                        suggested_class = max(
+                            same_level_classes,
+                            key=lambda item: (available_seats(item), -int(item.get('number') or 0), -int(item.get('id') or 0)),
+                        )
+                if suggested_class:
+                    row['suggested_class_id'] = suggested_class.get('id')
+                    row['suggested_class_number'] = suggested_class.get('number')
+                    row['suggested_class_level'] = suggested_class.get('assigned_level') or row['placement_level']
+            else:
+                row['placement_level'] = ''
+                row['placement_test_id'] = None
+                row['placement_test_date'] = ''
+                row['suggested_class_id'] = None
+                row['suggested_class_number'] = None
+                row['suggested_class_level'] = ''
+
+        manual_levels = list(dict.fromkeys(manual_levels + [str(item.get('assigned_level') or '').strip() for item in manual_classes if item.get('assigned_level')]))
+    return result, manual_result, manual_levels, manual_classes
+
+
+def gray_enrollments_for_ids(student_ids, term_id):
+    """ثبت‌نام‌های خاکستریِ انتقالی در کلاس‌های ترم مقصد برای گروهی از دانش‌آموزان."""
+    from .models import ClassSlotEnrollment
+    if not student_ids:
+        return []
+    return ClassSlotEnrollment.objects.filter(
+        student_id__in=student_ids, class_slot__term_id=term_id,
+        is_carryover=True, carryover_confirmed=False, payment_verified=True,
+    ).select_related('class_slot').order_by('class_slot__number', 'id')
 
 
 class DropoutExtractListRefreshPreviewView(APIView):
@@ -854,6 +1109,9 @@ class DropoutExtractListRefreshPreviewView(APIView):
             'b_source': request.data.get('b_source') or 'db',
             'skipped_no_national_code': preview['skipped_no_national_code'],
             'additions': preview['additions'],
+            'matched_waiting': preview['matched_waiting'],
+            'manual_additions': preview['manual_additions'],
+            'manual_levels': preview['manual_levels'], 'manual_classes': preview['manual_classes'],
             'comparison_rows': preview['comparison_rows'],
         })
 
@@ -868,8 +1126,18 @@ class DropoutExtractListRefreshConfirmView(APIView):
         requested = request.data.get('items')
         if not isinstance(requested, list):
             return Response({'error': 'فهرست افراد انتخاب‌شده معتبر نیست.'}, status=status.HTTP_400_BAD_REQUEST)
+        requested_matches = request.data.get('register_matches', [])
+        if not isinstance(requested_matches, list):
+            return Response({'error': 'فهرست انتقالی‌های تطبیق‌یافته معتبر نیست.'}, status=status.HTTP_400_BAD_REQUEST)
+        requested_manual_registrations = request.data.get('manual_registrations', [])
+        if not isinstance(requested_manual_registrations, list):
+            return Response({'error': 'فهرست ثبت‌نام دستی افراد تازه معتبر نیست.'}, status=status.HTTP_400_BAD_REQUEST)
         if len(requested) > 5000:
             return Response({'error': 'در هر نوبت حداکثر ۵۰۰۰ فرد قابل افزودن است.'}, status=status.HTTP_400_BAD_REQUEST)
+        if len(requested_matches) > 5000:
+            return Response({'error': 'در هر نوبت حداکثر ۵۰۰۰ انتقالی قابل ثبت است.'}, status=status.HTTP_400_BAD_REQUEST)
+        if len(requested_manual_registrations) > 5000:
+            return Response({'error': 'در هر نوبت حداکثر ۵۰۰۰ فرد تازه برای ثبت دستی قابل پردازش است.'}, status=status.HTTP_400_BAD_REQUEST)
         try:
             list_id = int(request.data.get('list_id'))
         except (TypeError, ValueError):
@@ -882,7 +1150,15 @@ class DropoutExtractListRefreshConfirmView(APIView):
             code = _valid_code(item.get('national_code') or item.get('key'))
             if code:
                 selected[code] = item.get('assigned_to')
+        selected_match_keys = {
+            str(item.get('key') or '') for item in requested_matches if isinstance(item, dict) and item.get('key')
+        }
+        selected_manual_registrations = {
+            str(item.get('key') or ''): item for item in requested_manual_registrations
+            if isinstance(item, dict) and item.get('key')
+        }
         from accounts.models import User
+        registered_matches, failed_matches = [], []
         with transaction.atomic():
             try:
                 saved = DropoutExtractList.objects.select_for_update().select_related('term', 'source_term').get(pk=list_id)
@@ -897,6 +1173,135 @@ class DropoutExtractListRefreshConfirmView(APIView):
             current_additions = {row['key']: row for row in preview['additions']}
             available_codes = set(current_additions)
             chosen_codes = [code for code in selected if code in available_codes]
+            current_matches = {str(row['key']): row for row in preview.get('matched_waiting', [])}
+            from .carryover import finalize_registration
+            from leads.models import UnregisteredStudent
+            for key in selected_match_keys:
+                candidate = current_matches.get(key)
+                if not candidate:
+                    failed_matches.append({'key': key, 'error': 'این فرد دیگر در فهرست منتظر ثبت‌نامِ قابل تطبیق نیست.'})
+                    continue
+                enrollment = ClassSlotEnrollment.objects.select_for_update().select_related('student', 'class_slot').filter(
+                    student_id=candidate['student_id'], class_slot_id=candidate['class_slot_id'],
+                    class_slot__term_id=saved.term_id, is_carryover=True,
+                    carryover_confirmed=False, payment_verified=True,
+                ).first()
+                if not enrollment:
+                    failed_matches.append({'key': key, 'error': 'ثبت‌نام خاکستریِ کلاس مقصد پیدا نشد؛ وضعیت فهرست را دوباره بررسی کنید.'})
+                    continue
+                from .disciplinary import disciplinary_guard
+                warning = disciplinary_guard(request, [enrollment.student], skip_unregistered=True)
+                if warning:
+                    warning_data = getattr(warning, 'data', {}) or {}
+                    failed_matches.append({'key': key, 'error': warning_data.get('error') or 'هشدار انضباطی/بدهی دارد؛ ثبت‌نام انجام نشد.'})
+                    continue
+                enrollment.carryover_confirmed = True
+                enrollment.save(update_fields=['carryover_confirmed'])
+                finalize_registration(enrollment.student, enrollment.class_slot)
+                conditions = Q()
+                code = _valid_code(enrollment.student.national_code)
+                phone = _digits(enrollment.student.phone)
+                if code:
+                    conditions |= Q(national_code=code)
+                elif phone and (candidate.get('first_name') or candidate.get('last_name')):
+                    conditions |= Q(phone=phone)
+                    if candidate.get('first_name'):
+                        conditions &= Q(first_name__iexact=candidate['first_name'])
+                    if candidate.get('last_name'):
+                        conditions &= Q(last_name__iexact=candidate['last_name'])
+                if conditions:
+                    UnregisteredStudent.objects.filter(
+                        term=saved.term, status=UnregisteredStudent.Status.TRACKING,
+                    ).filter(conditions).update(status=UnregisteredStudent.Status.REGISTERED, registered_at=timezone.now())
+                registered_matches.append({
+                    'key': key, 'name': f"{candidate.get('first_name') or ''} {candidate.get('last_name') or ''}".strip(),
+                    'class_number': enrollment.class_slot.number,
+                })
+
+            current_manual = {str(row['key']): row for row in preview.get('manual_additions', [])}
+            manual_registered, failed_manual = [], []
+            from types import SimpleNamespace
+            from .models import ClassSlot
+            from .carryover import register_student_in_slot
+            from leads.views import _resolve_unregistered_student, _slot_gender_ok
+            from .disciplinary import disciplinary_guard
+
+            def canonical_level(value):
+                return re.sub(r'[\s_-]+', '', str(value or '')).casefold()
+
+            for key, item in selected_manual_registrations.items():
+                candidate = current_manual.get(key)
+                if not candidate:
+                    failed_manual.append({'key': key, 'error': 'این فرد دیگر در فهرست تازه‌های Excel نیست؛ پیش‌نمایش را دوباره بسازید.'})
+                    continue
+                level = str(item.get('level') or '').strip()
+                slot_value = item.get('class_slot_id')
+                if not level or slot_value in (None, ''):
+                    continue
+                try:
+                    slot_id = int(slot_value)
+                except (TypeError, ValueError):
+                    failed_manual.append({'key': key, 'error': 'کلاس انتخاب‌شده معتبر نیست.'})
+                    continue
+                slot = ClassSlot.objects.select_for_update().filter(pk=slot_id, term_id=saved.term_id).first()
+                if not slot:
+                    failed_manual.append({'key': key, 'error': 'کلاس انتخاب‌شده متعلق به ترم مقصد نیست یا پیدا نشد.'})
+                    continue
+                if not slot.assigned_level or canonical_level(slot.assigned_level) != canonical_level(level):
+                    failed_manual.append({'key': key, 'error': 'سطح انتخاب‌شده با سطح کلاس انتخابی یکسان نیست.'})
+                    continue
+                adapter = SimpleNamespace(
+                    first_name=candidate.get('first_name') or '', last_name=candidate.get('last_name') or '',
+                    national_code=_valid_code(candidate.get('national_code')), phone=_digits(candidate.get('phone')),
+                    class_level=level, gender='',
+                )
+                student = User.objects.filter(pk=candidate.get('student_id'), role='student').first() if candidate.get('student_id') else None
+                if not student:
+                    student = _resolve_unregistered_student(adapter, create=True)
+                if not student:
+                    failed_manual.append({'key': key, 'error': 'ساخت یا یافتن پروندهٔ دانش‌آموز ممکن نشد.'})
+                    continue
+                warning = disciplinary_guard(request, [student], skip_unregistered=True)
+                if warning:
+                    warning_data = getattr(warning, 'data', {}) or {}
+                    failed_manual.append({'key': key, 'error': warning_data.get('error') or 'هشدار انضباطی/بدهی دارد؛ ثبت‌نام انجام نشد.'})
+                    continue
+                if not _slot_gender_ok(slot, student.gender):
+                    failed_manual.append({'key': key, 'error': 'جنسیت فرد با کلاس انتخاب‌شده همخوانی ندارد.'})
+                    continue
+                payment_method = str(item.get('payment_method') or ClassSlotEnrollment.PaymentMethod.CASH)
+                if payment_method not in {choice for choice, _label in ClassSlotEnrollment.PaymentMethod.choices}:
+                    failed_manual.append({'key': key, 'error': 'روش پرداخت انتخاب‌شده معتبر نیست.'})
+                    continue
+                try:
+                    tuition_amount = max(int(item.get('tuition_amount') or 0), 0)
+                except (TypeError, ValueError):
+                    failed_manual.append({'key': key, 'error': 'مبلغ ثبت‌نام معتبر نیست.'})
+                    continue
+                _enrollment, registration_error = register_student_in_slot(
+                    student, slot, payment_method=payment_method, tuition_amount=tuition_amount,
+                )
+                if registration_error:
+                    failed_manual.append({'key': key, 'error': registration_error})
+                    continue
+                conditions = Q()
+                if adapter.national_code:
+                    conditions |= Q(national_code=adapter.national_code)
+                elif adapter.phone and (adapter.first_name or adapter.last_name):
+                    conditions |= Q(phone=adapter.phone)
+                    if adapter.first_name:
+                        conditions &= Q(first_name__iexact=adapter.first_name)
+                    if adapter.last_name:
+                        conditions &= Q(last_name__iexact=adapter.last_name)
+                if conditions:
+                    UnregisteredStudent.objects.filter(
+                        term=saved.term, status=UnregisteredStudent.Status.TRACKING,
+                    ).filter(conditions).update(status=UnregisteredStudent.Status.REGISTERED, registered_at=timezone.now())
+                manual_registered.append({
+                    'key': key, 'name': f"{candidate.get('first_name') or ''} {candidate.get('last_name') or ''}".strip(),
+                    'class_number': slot.number, 'level': slot.assigned_level,
+                })
+
             assignments = {}
             for code in chosen_codes:
                 raw_staff_id = selected[code]
@@ -934,8 +1339,19 @@ class DropoutExtractListRefreshConfirmView(APIView):
             saved.save(update_fields=['rows', 'meta'])
 
         return Response({
-            'added_count': len(added_rows), 'registered_count': preview['registered_count'], 'list_id': saved.id,
+            'added_count': len(added_rows), 'manual_added_count': 0,
+            'added_keys': chosen_codes,
+            'addition_remaining_count': max(len(preview['additions']) - len(added_rows), 0),
+            'manual_registered_count': len(manual_registered),
+            'manual_registered': manual_registered,
+            'manual_unplaced_count': max(len(selected_manual_registrations) - len(manual_registered), 0),
+            'manual_remaining_count': max(len(preview.get('manual_additions', [])) - len(manual_registered), 0),
+            'failed_manual_registrations': failed_manual,
+            'registered_count': preview['registered_count'], 'list_id': saved.id,
             'list_name': saved.name, 'total_count': len(saved.rows or []),
+            'registered_matches_count': len(registered_matches), 'registered_matches': registered_matches,
+            'matched_waiting_remaining_count': max(len(preview.get('matched_waiting', [])) - len(registered_matches), 0),
+            'failed_matches': failed_matches,
         })
 
 
@@ -1254,16 +1670,18 @@ class DropoutExtractBulkRegisterPreviewView(APIView):
             statuses = list_registration_status(saved)
             not_coming = set(DropoutExtractFollowUp.objects.filter(saved_list=saved, not_coming=True).values_list('national_code', flat=True))
             slots = list(
-                ClassSlot.objects.filter(term_id=saved.term_id)
+                ClassSlot.objects.filter(term_id=saved.term_id).select_related('carried_from_slot')
                 .annotate(_seats_used=Count('enrollments', filter=Q(enrollments__payment_verified=True), distinct=True))
                 .order_by('number', 'day_type', 'time_slot')
             )
             slot_map = {sl.id: sl for sl in slots}
 
+            from .teacher_status import teacher_status
+
             def brief(sl):
                 return {
                     'id': sl.id, 'number': sl.number, 'level': sl.assigned_level or '', 'day': sl.day_type_display or '',
-                    'time_slot': sl.time_slot or '', 'teacher': sl.teacher_name or '', 'gender': sl.gender,
+                    'time_slot': sl.time_slot or '', 'teacher': teacher_status(sl)['label'], 'gender': sl.gender,
                     'seats_left': sl.capacity - sl._seats_used,
                 }
 
@@ -1294,12 +1712,16 @@ class DropoutExtractBulkRegisterPreviewView(APIView):
                 student = by_id.get(row.get('student_id')) or by_code.get(_valid_code(row.get('national_code')))
                 gray = next((e for e in gray_by_student.get(student.pk, []) if e.class_slot_id in slot_map), None) if student else None
                 new_slot = slot_map.get(gray.class_slot_id) if gray else None
+                origin = new_slot.carried_from_slot if (saved.mode == 'carryover' and new_slot) else None
                 rows.append({
                     'key': key, 'first_name': row.get('first_name') or '', 'last_name': row.get('last_name') or '',
                     'national_code': row.get('national_code') or '',
                     'old': {
                         'level': row.get('level') or '', 'class_number': row.get('class_number'),
                         'day': row.get('day') or '', 'time_slot': row.get('time_slot') or '', 'teacher': row.get('teacher') or '',
+                        # ردیف لیست انتقالی مشخصات کلاس مقصد را دارد؛ «قبلی» از کلاس مبدأ خوانده می‌شود
+                        **({'level': origin.assigned_level or '', 'class_number': origin.number, 'day': origin.day_type_display or '',
+                            'time_slot': origin.time_slot or '', 'teacher': origin.teacher_name or ''} if origin else {}),
                     },
                     'new_slot_id': new_slot.id if new_slot else None,
                     'new': brief(new_slot) if new_slot else None,

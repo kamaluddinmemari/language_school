@@ -193,11 +193,68 @@ class ClassRequestDetailView(generics.RetrieveUpdateDestroyAPIView):
                 instance.sessions.filter(session_number__gt=instance.session_count).delete()
                 ensure_sessions(instance)
                 response.data = self.get_serializer(instance).data
+        if response.status_code == 200 and str(instance.group_key or '').startswith('weak-extra-'):
+            instance.refresh_from_db()
+            try:
+                session_id = int(str(instance.group_key)[len('weak-extra-'):])
+            except ValueError:
+                session_id = None
+            if session_id:
+                from group_classes.models import GroupSession
+                from class_management.weak_extra import sync_weak_students_from_group_session
+                group_session = GroupSession.objects.filter(pk=session_id).first()
+                if group_session:
+                    status_map = {
+                        ClassRequest.Status.PENDING: GroupSession.Status.OPEN,
+                        ClassRequest.Status.REFERRED: GroupSession.Status.ASSIGNING,
+                        ClassRequest.Status.CONFIRMED: GroupSession.Status.CONFIRMED,
+                        ClassRequest.Status.COMPLETED: GroupSession.Status.COMPLETED,
+                        ClassRequest.Status.REJECTED: GroupSession.Status.REJECTED,
+                        ClassRequest.Status.CANCELLED: GroupSession.Status.CANCELLED,
+                    }
+                    for field in ('session_count', 'is_online', 'meeting_link', 'language_level', 'class_date', 'session_duration', 'teacher', 'is_completed', 'completed_at'):
+                        setattr(group_session, field, getattr(instance, field))
+                    group_session.status = status_map.get(instance.status, group_session.status)
+                    group_session.save()
+                    sync_weak_students_from_group_session(group_session)
         return response
 
     def destroy(self, request, *args, **kwargs):
         if request.user.role not in ('admin', 'evaluator'):
             return Response({'error': 'فقط مدیر یا مدیر آموزش می‌تونه حذف کنه'}, status=status.HTTP_403_FORBIDDEN)
+        instance = self.get_object()
+        group_key = str(instance.group_key or '')
+        if group_key.startswith('weak-extra-'):
+            try:
+                session_id = int(group_key[len('weak-extra-'):])
+            except ValueError:
+                session_id = None
+            if session_id:
+                from class_management.models import WeakStudent
+                from group_classes.models import GroupSession, GroupSessionParticipant
+                from class_management.weak_extra import _refresh_notes, sync_weak_admin_class_requests
+                group_session = GroupSession.objects.filter(pk=session_id).first()
+                weak = WeakStudent.objects.filter(
+                    extra_group_session_id=session_id, student_id=instance.student_id,
+                ).first()
+                if group_session and weak:
+                    with transaction.atomic():
+                        GroupSessionParticipant.objects.filter(
+                            group_session=group_session, student_id=instance.student_id,
+                        ).delete()
+                        weak.extra_kind = ''
+                        weak.extra_online = False
+                        weak.extra_sessions = 0
+                        weak.extra_price = None
+                        weak.extra_group_session = None
+                        weak.save(update_fields=['extra_kind', 'extra_online', 'extra_sessions', 'extra_price', 'extra_group_session'])
+                        instance.delete()
+                        if group_session.participants.exists():
+                            sync_weak_admin_class_requests(group_session)
+                            _refresh_notes(group_session)
+                        else:
+                            group_session.delete()
+                    return Response(status=status.HTTP_204_NO_CONTENT)
         return super().destroy(request, *args, **kwargs)
 
 

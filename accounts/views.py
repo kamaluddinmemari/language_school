@@ -1205,6 +1205,16 @@ class StudentStatusCheckView(APIView):
             import logging
             logging.getLogger(__name__).exception('last level lookup failed')
 
+        weak_by_student = {}
+        try:
+            from class_management.models import WeakStudent
+            ids = [getattr(e['person'], 'id', None) for e in people.values() if getattr(e['person'], 'role', None) == 'student']
+            for w in WeakStudent.objects.filter(student_id__in=[i for i in ids if i], status=WeakStudent.Status.ACTIVE).select_related('term'):
+                weak_by_student[w.student_id] = {'term_title': w.term.title if w.term_id else '', 'level': w.level, 'start_score': w.start_score, 'target_score': w.target_score}
+        except Exception:  # خطای این بخش نباید جست‌وجو را خراب کند
+            import logging
+            logging.getLogger(__name__).exception('weak student lookup failed')
+
         results = []
         for entry in list(people.values())[:self.MAX_RESULTS]:
             person = entry['person']
@@ -1213,6 +1223,7 @@ class StudentStatusCheckView(APIView):
             student_id = getattr(person, 'id', None)
             results.append({
                 'student_id': student_id if is_student else None,
+                'weak_student': weak_by_student.get(student_id) if is_student else None,
                 'has_ever_enrolled': student_id in ever_enrolled_student_ids if is_student else False,
                 'can_register_unregistered': can_edit_menu(request.user, 'followups'),
                 'unregistered_records': [

@@ -13,6 +13,7 @@ STANDARD_MONTHLY_HOURS = 220
 STANDARD_DAILY_HOURS = 7.33
 DEFAULT_MORNING_LEAVE_HOURS = 3
 DEFAULT_EVENING_LEAVE_HOURS = 5
+DEFAULT_ANNUAL_DAILY_LEAVE_DAYS = 13
 OVERTIME_MULTIPLIER = 1.4  # نرخ اضافه‌کاری طبق عرف رایج (۱٫۴ برابر نرخ ساعتی عادی)
 EMPLOYEE_INSURANCE_RATE = 0.07  # سهم بیمه‌ی کارمند (۷٪ مزد مبنای بیمه)
 
@@ -431,6 +432,11 @@ class MonthlyPayroll(models.Model):
         """مبلغ کسرکار همین ماه، شامل کسر ساعتی و کسر روز ناشی از کسری کارکرد."""
         return round(float(self.undertime_deduction or 0) + float(self.daily_wage or 0) * int(self.automatic_absence_days or 0))
 
+    @property
+    def excess_daily_leave_deduction_this_month(self):
+        """مبلغ کسر حقوق بابت ساعات مرخصی روزانهٔ مازاد بر سهمیه در این ماه."""
+        return round(float(self.hourly_wage or 0) * float(self.excess_daily_leave_hours_this_month or 0))
+
     def _leave_shortfall_without_payslip(self):
         """ماه‌هایی از همین سال که مرخصی مازاد دارند ولی هنوز فیش ندارند."""
         recorded = {record.jalali_month for record in self._year_payroll_records()}
@@ -782,7 +788,9 @@ def daily_leave_usage_by_month(user, jalali_year):
     فقط روزهای بعد از تمام‌شدن سهمیه «مازاد» (کسرکار) حساب می‌شوند. اگر برای آن سال سقف مرخصی
     تعریف نشده باشد، هیچ روزی مازاد نیست."""
     balance = LeaveBalance.objects.filter(user=user, jalali_year=jalali_year).first()
-    limit = int(balance.annual_days) if balance else None
+    # Daily leave consumes one annual pool; the separate monthly hourly allowance
+    # must never affect whether a daily request is considered excess.
+    limit = int(balance.annual_days) if balance else DEFAULT_ANNUAL_DAILY_LEAVE_DAYS
     months, used_days = {}, 0
     requests = user.leave_requests.filter(status='approved', leave_type=LeaveRequest.LeaveType.DAILY).order_by('start_date', 'id')
     for request in requests:
@@ -809,14 +817,15 @@ def daily_leave_usage_by_month(user, jalali_year):
 
 class LeaveBalance(models.Model):
     """
-    سقف مرخصیِ مجاز هر کارمند در یک سال کاری شمسی — فقط توسط مدیر تعیین می‌شود.
+    سقف مرخصیِ روزانهٔ مجاز هر کارمند در یک سال کاری شمسی — پیش‌فرض ۱۳ روز است و
+    مصرف آن در تمام ماه‌های سال تجمیع می‌شود.
     مرخصی روزانه سالانه حساب می‌شود (annual_days)، ولی مرخصی ساعتی طبق درخواست کاربر
     ماهانه است: هر ماه دوباره به‌اندازه‌ی monthly_hourly_allowance شارژ می‌شود و مصرفِ
     هر ماه جدا از ماه‌های دیگر محاسبه می‌شود (مثل «هرماه سهمیه‌ی تازه»، نه یک استخر سالانه).
     """
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='leave_balances')
     jalali_year = models.PositiveIntegerField()
-    annual_days = models.PositiveIntegerField(default=0, help_text='عدد مرخصی روزانه‌ی مجاز در این سال')
+    annual_days = models.PositiveIntegerField(default=DEFAULT_ANNUAL_DAILY_LEAVE_DAYS, help_text='سقف مرخصی روزانه‌ی کل سال (پیش‌فرض ۱۳ روز؛ مستقل از سهمیه‌ی ماهانه‌ی مرخصی ساعتی)')
     monthly_hourly_allowance = models.DecimalField(max_digits=6, decimal_places=2, default=0, help_text='مقدار مجاز مرخصی ساعتی — در هر ماه (نه کل سال)')
 
     class Meta:
@@ -867,6 +876,7 @@ class LeaveBalance(models.Model):
                 'days': usage['excess_days'], 'hours': round(usage['excess_hours'], 2),
                 'morning_hours': round(usage['excess_morning_hours'], 2),
                 'evening_hours': round(usage['excess_evening_hours'], 2),
+                'deduction': round(MonthlyPayroll(user=self.user, jalali_year=self.jalali_year, jalali_month=month).hourly_wage * usage['excess_hours']),
             }
             for month, usage in sorted(daily_leave_usage_by_month(self.user, self.jalali_year).items())
             if usage['excess_days']
