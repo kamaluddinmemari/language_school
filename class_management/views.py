@@ -19,7 +19,7 @@ from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.permissions import IsAuthenticated
 import jdatetime
-from .models import ClassSlot, ClassSlotEnrollment, TuitionSetting, DiscountedPerson, EnrollmentRefund, WalletTransaction, infer_age_group_from_level, _jalali, LevelRenewalApproval, Term, TermHoliday, TermRetentionFollowUp, OnlineCourse, OnlineCourseEnrollment, PaymentSettings, ClassAttendance, OnlineCourseActionRequest, GraduatedStudentInfo, GraduateSafirArchive, GraduateSafirArchiveFolder
+from .models import ClassSlot, ClassSlotEnrollment, TuitionSetting, DiscountedPerson, EnrollmentRefund, WalletTransaction, infer_age_group_from_level, _jalali, LevelRenewalApproval, Term, TermHoliday, TermRetentionFollowUp, OnlineCourse, OnlineCourseEnrollment, PaymentSettings, ClassAttendance, OnlineCourseActionRequest, GraduatedStudentInfo, GraduateSafirArchive, GraduateSafirArchiveFolder, WeakStudent
 from .models import THREE_DAY_TIME_SLOTS, THURSDAY_MORNING_SLOT, THURSDAY_EVENING_SLOT, FRIDAY_SLOT, FRIDAY_MORNING_SLOT, FRIDAY_EVENING_SLOT
 
 # QR و جلسات استادان فعلاً غیرفعال هستند؛ نبودن مدل‌های این بخش‌ها نباید مانع اجرای ترم و کلاس شود.
@@ -1983,6 +1983,10 @@ class StudentClassSearchView(APIView):
                 enrollments = enrollments.filter(token_q)
 
         rows = []
+        weak_student_ids = set(WeakStudent.objects.filter(
+            term=term, status=WeakStudent.Status.ACTIVE,
+            student_id__in=enrollments.values('student_id'),
+        ).values_list('student_id', flat=True))
         for enrollment in enrollments.order_by('student__last_name', 'student__first_name', 'class_slot__number')[:self.MAX_ROWS]:
             slot, student = enrollment.class_slot, enrollment.student
             rows.append({
@@ -1995,12 +1999,14 @@ class StudentClassSearchView(APIView):
                 'gender': student.gender or '',
                 'phone': student.phone or '',
                 'level': slot.assigned_level or '',
+                'age_group': infer_age_group_from_level(slot.assigned_level) or '',
                 'class_number': slot.number,
                 'day': slot.day_type_display,
                 'time': slot.time_slot or '',
                 'teacher': slot.teacher_name or '',
                 'slot_id': slot.id,
                 'payment_verified': enrollment.payment_verified,
+                'is_weak': student.id in weak_student_ids,
             })
         return Response({'term_id': term.id, 'term_title': term_title, 'count': len(rows), 'results': rows})
 
@@ -2868,10 +2874,16 @@ class ClassSlotRosterView(generics.ListAPIView):
         ).filter(
             Q(is_carryover=False) | Q(carryover_confirmed=True)
         ).exclude(class_slot_id=OuterRef('class_slot_id'))
+        active_weak_student = WeakStudent.objects.filter(
+            student_id=OuterRef('student_id'),
+            class_slot_id=OuterRef('class_slot_id'),
+            status=WeakStudent.Status.ACTIVE,
+        )
         return ClassSlotEnrollment.objects.filter(
             class_slot_id=self.kwargs['pk'], payment_verified=True,
         ).select_related('student', 'class_slot').annotate(
             has_other_current_class=Exists(enrollment_in_other_class),
+            is_weak=Exists(active_weak_student),
         )
 
 

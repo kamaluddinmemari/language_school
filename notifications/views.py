@@ -262,16 +262,36 @@ class FollowupNoticeView(APIView):
             counts[employee_id] = counts.get(employee_id, 0) + max(count, 0)
         staff = {u.id: u for u in User.objects.filter(id__in=counts, role__in=TASK_STAFF_ROLES, is_active=True)}
         today = timezone.localdate()
+        # اگر برای این کارمند و این بخش از قبل پیام فعال (منقضی‌نشده و بایگانی‌نشده) وجود دارد، پیام جدید لازم نیست.
+        active_notices = DailyTask.objects.filter(is_active=True, archived_at__isnull=True).filter(
+            models.Q(source_key=f'{NOTICE_KEY}:{label}'[:80]) | models.Q(source_key=NOTICE_KEY, title=f'ارجاع جدید: {label}'[:180])
+        ).filter(models.Q(end_date__isnull=True) | models.Q(end_date__gte=today))
+        already = set(active_notices.filter(assigned_to__id__in=list(staff)).values_list('assigned_to__id', flat=True))
+        needed = [employee_id for employee_id in counts if employee_id in staff and employee_id not in already]
+        if str(request.data.get('check', '')).lower() in ('1', 'true', 'yes'):
+            return Response({'needed': needed, 'already_active': sorted(already)})
+        # عنوان، متن، مهلت (روز) و ستاره‌دار بودن را مدیر هنگام تأیید تنظیم می‌کند؛ پیش‌فرض‌ها مثل قبل است.
+        try:
+            days = int(request.data.get('days', 2))
+        except (TypeError, ValueError):
+            days = 2
+        days = min(max(days, 0), 365)
+        custom_title = str(request.data.get('title') or '').strip()[:180]
+        custom_body = str(request.data.get('body') or '').strip()
+        is_starred = str(request.data.get('is_starred', 'true')).lower() in ('1', 'true', 'yes', 'on')
         created = 0
         for employee_id, count in counts.items():
             user = staff.get(employee_id)
-            if not user:
+            if not user or employee_id in already:
                 continue
-            body = (f'{count} مورد جدید' if count else 'مورد جدید') + f' در بخش «{label}» به شما ارجاع شد. از بخش «پیگیری موارد توسط کارمندان» پیگیری کنید.'
+            count_text = f'{count} مورد جدید' if count else 'مورد جدید'
+            default_body = f'{count_text} در بخش «{label}» به شما ارجاع شد. از بخش «پیگیری موارد توسط کارمندان» پیگیری کنید.'
+            body = custom_body.replace('{count}', str(count) if count else 'چند').replace('{label}', label) if custom_body else default_body
             task = DailyTask.objects.create(
-                title=f'ارجاع جدید: {label}'[:180], body=body, link_label='اینجا', link_url='/employee-followups',
-                start_date=today, end_date=today + timedelta(days=2), show_body_with_title=True,
-                is_information=True, is_active=True, created_by=request.user, source_key=NOTICE_KEY,
+                title=(custom_title or f'ارجاع جدید: {label}')[:180], body=body, link_label='اینجا', link_url='/employee-followups',
+                start_date=today, end_date=today + timedelta(days=days), show_body_with_title=True,
+                is_information=True, is_active=True, is_starred=is_starred, created_by=request.user,
+                source_key=f'{NOTICE_KEY}:{label}'[:80],
             )
             task.assigned_to.set([user])
             created += 1
@@ -390,7 +410,7 @@ class DailyTaskArchiveView(APIView):
     def get(self, request):
         cutoff = timezone.now() - timedelta(days=5)
         today = timezone.localdate()
-        expired_notice = models.Q(source_key=NOTICE_KEY, end_date__lt=today)
+        expired_notice = (models.Q(source_key=NOTICE_KEY) | models.Q(source_key__startswith=f'{NOTICE_KEY}:')) & models.Q(end_date__lt=today)
         qs = DailyTask.objects.filter(is_active=True).annotate(
             last_completion=models.Max('completions__completed_at')
         ).filter(
@@ -439,7 +459,7 @@ class DailyTaskArchiveView(APIView):
                 last_completion=models.Max('completions__completed_at')
             ).filter(
                 models.Q(is_information=False) & (models.Q(archived_at__isnull=False) | models.Q(last_completion__lte=cutoff))
-                | models.Q(source_key=NOTICE_KEY, end_date__lt=timezone.localdate())
+                | (models.Q(source_key=NOTICE_KEY) | models.Q(source_key__startswith=f'{NOTICE_KEY}:')) & models.Q(end_date__lt=timezone.localdate())
             ).values_list('pk', flat=True))
         if not archived_ids:
             return Response({'deleted': 0})

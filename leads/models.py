@@ -698,6 +698,7 @@ class EmployeeFollowupDeadlineRule(models.Model):
         GRADUATE_INFORMATION = 'graduate-information', 'ارسال و دریافت اطلاعات فارغ‌التحصیلان'
         LIBRARY = 'library', 'پیگیری کتابخانه'
         WEAK_STUDENTS = 'weak-students', 'اخذ لیست دانش‌آموزان ضعیف'
+        MISSED_EXAM = 'missed-exam', 'پیگیری دانش‌آموزانی که امتحان نداده‌اند'
 
     term = models.ForeignKey(
         'class_management.Term', on_delete=models.CASCADE,
@@ -811,3 +812,14 @@ class EmployeeFollowupRound(models.Model):
 
     class Meta:
         ordering = ['-completed_at']
+
+
+class EmployeeFollowupPause(models.Model):
+    """غیرفعال‌سازی موقت یک عنوان پیگیری در یک ترم؛ تا فعال‌سازی مجدد برای کارمندان هم غیرفعال است."""
+    term = models.ForeignKey('class_management.Term', on_delete=models.CASCADE, related_name='employee_followup_pauses')
+    followup_type = models.CharField(max_length=30, choices=EmployeeFollowupDeadlineRule.FollowupType.choices)
+    paused_at = models.DateTimeField(default=timezone.now)
+    paused_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['term', 'followup_type'], name='unique_employee_followup_pause')]

@@ -1010,6 +1010,12 @@ class StudentStatusCheckView(APIView):
         from class_management.models import ClassSlotEnrollment, Term
         today = timezone.localdate()
         term = Term.objects.filter(start_date__isnull=False, start_date__lte=today).order_by('-start_date', '-id').first()
+        previous_term = None
+        if term:
+            chronological_terms = list(Term.objects.order_by('start_date', 'id'))
+            chronological_ids = [item.id for item in chronological_terms]
+            if term.id in chronological_ids and chronological_ids.index(term.id) > 0:
+                previous_term = chronological_terms[chronological_ids.index(term.id) - 1]
         next_term = None
         if term:
             next_term = Term.objects.filter(start_date__gt=term.start_date).order_by('start_date', 'id').first()
@@ -1017,6 +1023,64 @@ class StudentStatusCheckView(APIView):
         enrollment_state_by_student = {}
         next_classes_by_student = {}
         student_ids = [getattr(e['person'], 'id', None) for e in people.values() if getattr(e['person'], 'role', None) == 'student']
+        previous_missed_exam_by_student = {}
+        missed_exam_history_by_student = {}
+        missed_exam_top15_by_student = {}
+        if student_ids:
+            from django.db.models import Q as _Q
+            from class_management.models import MissedExamFollowup
+            # سوابق همهٔ ترم‌ها، با تطبیق شناسه و کد ملی برای ردیف‌های دستیِ بدون اتصال مستقیم.
+            code_to_student = {}
+            for entry_item in people.values():
+                person_item = entry_item['person']
+                code = str(getattr(person_item, 'national_code', '') or '').strip()
+                if getattr(person_item, 'role', None) == 'student' and code:
+                    code_to_student[code] = person_item.id
+            history_by_key = {}
+            missed_rows = MissedExamFollowup.objects.filter(
+                _Q(student_id__in=student_ids) | _Q(national_code__in=list(code_to_student))
+            ).select_related('term').order_by('term__start_date', 'term_id', 'id')
+            for missed_row in missed_rows:
+                owner_id = missed_row.student_id if missed_row.student_id in student_ids else code_to_student.get(str(missed_row.national_code or '').strip())
+                if not owner_id:
+                    continue
+                key = (owner_id, missed_row.term_id)
+                grouped = history_by_key.setdefault(key, {'term_id': missed_row.term_id, 'term_title': missed_row.term.title if missed_row.term_id else '', 'exam_types': []})
+                exams = missed_row.exam_types or ([missed_row.exam_type] if missed_row.exam_type else [])
+                grouped['exam_types'].extend(exams)
+            exam_labels = dict(MissedExamFollowup.EXAM_TYPES)
+            for (owner_id, term_id), grouped in history_by_key.items():
+                exams = list(dict.fromkeys(grouped['exam_types']))
+                if not exams:
+                    continue
+                labels = [exam_labels.get(exam, exam) for exam in exams]
+                history_item = {**grouped, 'exam_types': exams, 'exam_labels': labels, 'exam_label': '، '.join(labels)}
+                missed_exam_history_by_student.setdefault(owner_id, []).append(history_item)
+                if previous_term and term_id == previous_term.id:
+                    previous_missed_exam_by_student[owner_id] = history_item
+            # رتبه‌بندی سراسری تعداد آزمون‌های ثبت‌شده به‌عنوان انجام‌نشده؛ فقط ۱۵ رتبهٔ اول به وضعیت دانش‌آموز افزوده می‌شوند.
+            student_id_by_code = {
+                str(code or '').strip(): sid
+                for sid, code in User.objects.filter(role='student').values_list('id', 'national_code')
+                if str(code or '').strip()
+            }
+            totals = {}
+            for missed_row in MissedExamFollowup.objects.values('student_id', 'national_code', 'exam_types', 'exam_type', 'term_id').iterator():
+                owner_id = missed_row['student_id'] or student_id_by_code.get(str(missed_row['national_code'] or '').strip())
+                if not owner_id:
+                    continue
+                exams = missed_row['exam_types'] or ([missed_row['exam_type']] if missed_row['exam_type'] else [])
+                aggregate = totals.setdefault(owner_id, {'missed_exams': set(), 'terms': set()})
+                term_id = missed_row['term_id']
+                aggregate['missed_exams'].update((term_id, exam) for exam in exams)
+                if not exams:
+                    aggregate['missed_exams'].add((term_id, '__unknown__'))
+                aggregate['terms'].add(term_id)
+            top_students = sorted(totals.items(), key=lambda item: (-len(item[1]['missed_exams']), -len(item[1]['terms']), item[0]))[:15]
+            missed_exam_top15_by_student = {
+                student_id: {'rank': rank, 'missed_exam_count': len(values['missed_exams']), 'term_count': len(values['terms'])}
+                for rank, (student_id, values) in enumerate(top_students, start=1)
+            }
         ever_enrolled_student_ids = set(ClassSlotEnrollment.objects.filter(student_id__in=student_ids).values_list('student_id', flat=True).distinct()) if student_ids else set()
         if term and student_ids:
             enrollments = ClassSlotEnrollment.objects.filter(
@@ -1223,6 +1287,9 @@ class StudentStatusCheckView(APIView):
             student_id = getattr(person, 'id', None)
             results.append({
                 'student_id': student_id if is_student else None,
+                'previous_term_missed_exam': previous_missed_exam_by_student.get(student_id) if is_student else None,
+                'missed_exam_history': missed_exam_history_by_student.get(student_id, []) if is_student else [],
+                'missed_exam_top15': missed_exam_top15_by_student.get(student_id) if is_student else None,
                 'weak_student': weak_by_student.get(student_id) if is_student else None,
                 'has_ever_enrolled': student_id in ever_enrolled_student_ids if is_student else False,
                 'can_register_unregistered': can_edit_menu(request.user, 'followups'),

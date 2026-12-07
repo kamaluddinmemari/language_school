@@ -6,9 +6,12 @@ import re
 
 from level_tests.models import StandardLevel
 
-from .weak_content import pick
-
 SESSION_COUNT = 15
+
+_KIDS_BOOKS = {
+    'e': 'Super Minds Starter', 's': 'Super Minds 1', 'g': 'Super Minds 2',
+    'u': 'Super Minds 3', 'm': 'Super Minds 4', 'h': 'Super Minds 5',
+}
 
 
 def quiz_session_map(count):
@@ -17,16 +20,16 @@ def quiz_session_map(count):
 
 # (کلید، عنوان، شرح کوتاه، مراحل دقیق انجام، چیزی که باید تحویل دهد، زمان تقریبی به دقیقه)
 _SKILLS = [
-    ('vocab', 'واژگان', 'یادگیری و کاربرد ۸ واژهٔ پیشنهادی ({unit})',
-     ['هر واژه را ۳ بار بلند بخوان و تلفظ آن را با دیکشنری آنلاین یا اپ آموزشی بشنو و تکرار کن.',
-      'در دفتر مخصوص واژگان، برای هر واژه یک سطر بنویس: معنی فارسی، نوع کلمه (اسم/فعل/صفت) و یک جملهٔ انگلیسی ساخته‌شدهٔ خودت.',
-      'سه واژه‌ای را که سخت‌تر بود فردا دوباره بدون نگاه‌کردن بنویس و با دفتر چک کن.'],
-     'دفتر واژگان با ۸ سطر کامل (واژه + معنی + نوع کلمه + جمله)', 15),
-    ('grammar', 'گرامر', 'یادگیری و تمرین قاعدهٔ گرامری ({unit})',
-     ['فرمول و مثال‌های این قاعده را از کتاب یا یادداشت کلاس بخوان و فرمول را یک بار در دفتر بنویس.',
-      'سه تمرین مصداقی همین برگه را در دفتر حل کن (بدون نگاه‌کردن به جواب‌ها)؛ بعد جواب‌های داخل پرانتز را با خودت چک کن.',
-      'پنج جملهٔ جدید دربارهٔ زندگی خودت با همین قاعده بنویس.'],
-     'پاسخ سه تمرین + پنج جملهٔ خودت در دفتر گرامر', 15),
+    ('vocab', 'واژگان', 'یادگیری و کاربرد واژگان همان بخش ({unit})',
+     ['از واژگان همان یونیتِ کتاب معرفی‌شده برای این سطح، ۶ واژه (برای کودکان) یا ۸ واژه (برای نوجوانان و بزرگسالان) انتخاب کن.',
+      'معنی و تلفظ هر واژه را از کتاب/فایل صوتی همان درس بررسی کن و در دفتر بنویس.',
+      'برای هر واژه یک جملهٔ تازه و متناسب با سطح خودت بساز؛ سه واژهٔ دشوارتر را جلسهٔ بعد از حفظ بازگو کن.'],
+     'دفتر واژگان همان یونیت با معنی، تلفظ و جملهٔ نمونه', 15),
+    ('grammar', 'گرامر', 'یادگیری و تمرین گرامر همان بخش ({unit})',
+     ['قاعده و مثال‌های گرامریِ همین یونیت را در کتاب بخوان و با زبان خودت در یک یا دو خط خلاصه کن.',
+      'تمرین‌های گرامری همان یونیت را در کتاب کار حل کن؛ اگر کتاب کار در دسترس نیست، استاد سه تمرین از همان قاعده تعیین کند.',
+      'سه جملهٔ تازه با همان قاعده بنویس و پاسخ‌ها را با کلید یا استاد بررسی کن.'],
+     'خلاصهٔ قاعده + پاسخ تمرین‌های کتاب کار + سه جملهٔ خودساخته', 15),
     ('listening', 'شنیداری', 'گوش‌دادن فعال به فایل صوتی ({unit})',
      ['فایل صوتی همین بخش از کتاب یا سایت را یک بار بدون نگاه‌کردن به متن گوش بده.',
       'بار دوم گوش بده و ۵ واژه یا عبارت جدید یادداشت کن.',
@@ -65,18 +68,50 @@ def _units(text):
 
 
 def _term_position(sl):
-    """جایگاه این سطح (ترم) در کتابش: از ترتیب سطح‌های هم‌کتاب؛ برای بزرگسالان کدهای دورقمی مثل ۱۱…۱۶ هم پشتیبانی می‌شود."""
+    """جایگاه ترم در کتاب؛ کدهای استاندارد را مستقیماً می‌خواند و برای کد سفارشی از گروه هم‌کتاب کمک می‌گیرد."""
     if not sl:
         return None
+    inferred = _term_from_code(sl.age_group, sl.code)
+    if inferred:
+        return inferred
     if sl.book:
         peers = list(StandardLevel.objects.filter(age_group=sl.age_group, book__iexact=sl.book).order_by('order', 'code'))
         if len(peers) > 1:
             for index, peer in enumerate(peers, start=1):
                 if peer.pk == sl.pk:
                     return index
-    code = str(sl.code or '').strip()
-    if sl.age_group == 'adult' and re.fullmatch(r'\d{2}', code) and 1 <= int(code[-1]) <= 6:
-        return int(code[-1])
+    return None
+
+
+def _term_from_code(age_group, code):
+    """ترم کتاب را از کدهای رایج سطح استخراج می‌کند: E1..E5، Teen1..15 و 11..66/101..606."""
+    value = str(code or '').strip().lower()
+    if age_group == 'kids':
+        match = re.fullmatch(r'[a-z]([1-5])', value)
+        return int(match.group(1)) if match else None
+    if age_group == 'teen':
+        match = re.fullmatch(r'teen\s*(\d+)', value)
+        number = int(match.group(1)) if match else 0
+        return (number - 1) % 3 + 1 if 1 <= number <= 15 else None
+    if age_group == 'adult':
+        match = re.fullmatch(r'([1-6])0([1-6])', value) or re.fullmatch(r'([1-6])([1-6])', value)
+        return int(match.group(2)) if match else None
+    return None
+
+
+def _book_from_code(age_group, code):
+    """نام کتاب استاندارد را در صورت شناخته‌شدن از سطح استنتاج می‌کند؛ مقدار ثبت‌شدهٔ پنل اولویت دارد."""
+    value = str(code or '').strip().lower()
+    if age_group == 'kids':
+        match = re.fullmatch(r'([a-z])[1-5]', value)
+        return _KIDS_BOOKS.get(match.group(1)) if match else None
+    if age_group == 'teen':
+        match = re.fullmatch(r'teen\s*(\d+)', value)
+        number = int(match.group(1)) if match else 0
+        return f'Project {(number - 1) // 3 + 1}' if 1 <= number <= 15 else None
+    if age_group == 'adult':
+        match = re.fullmatch(r'([1-6])0[1-6]', value) or re.fullmatch(r'([1-6])[1-6]', value)
+        return f'Evolve {match.group(1)}' if match else None
     return None
 
 
@@ -84,14 +119,14 @@ def curriculum_units(age_group, term_no):
     """یونیت‌های تدریس‌شده در ترم ‎term_no‎ از کتاب.
     بزرگسال: ۶ ترم، هر ترم ۲ یونیت (۱-۲، ۳-۴، …).
     کودک: ۵ ترم؛ ترم ۱ Welcome + Unit 1، سپس ۲-۳، ۴-۵، ۶-۷، ۸-۹.
-    نوجوان: ۳ ترم؛ ترم ۱ Project + Unit 1-2، سپس ۳-۴ و ۵-۶."""
+    نوجوان: ۳ ترم؛ هر ترم دو یونیت (۱-۲، ۳-۴، ۵-۶)."""
     k = int(term_no or 0)
     if age_group == 'adult' and 1 <= k <= 6:
         return [f'Unit {2 * k - 1}', f'Unit {2 * k}']
     if age_group == 'kids' and 1 <= k <= 5:
         return ['Welcome Unit', 'Unit 1'] if k == 1 else [f'Unit {2 * k - 2}', f'Unit {2 * k - 1}']
     if age_group == 'teen' and 1 <= k <= 3:
-        return (['Project', 'Unit 1', 'Unit 2'] if k == 1 else [f'Unit {2 * k - 1}', f'Unit {2 * k}'])
+        return [f'Unit {2 * k - 1}', f'Unit {2 * k}']
     return []
 
 
@@ -102,13 +137,9 @@ def level_info(level):
     if not units and sl:  # سطحی که از الگوی بالا پیروی نمی‌کند: همان یونیت‌های تعریف‌شده در سطح
         nums = _units(sl.final_units) or _units(sl.midterm_units)
         units = [f'Unit {n}' for n in nums]
-    frac = 0.0
-    if sl:
-        order = list(StandardLevel.objects.filter(age_group=sl.age_group).order_by('order', 'code').values_list('pk', flat=True))
-        if len(order) > 1 and sl.pk in order:
-            frac = order.index(sl.pk) / (len(order) - 1)
-    return {'level': str(level or ''), 'book': (sl.book if sl else '') or '', 'term_in_book': term_no, 'term_units': units,
-            'age_group': sl.age_group if sl else '', 'level_frac': frac}
+    book = ((sl.book if sl else '') or '').strip() or (_book_from_code(sl.age_group, sl.code) if sl else None) or ''
+    return {'level': str(level or ''), 'book': book, 'term_in_book': term_no, 'term_units': units,
+            'age_group': sl.age_group if sl else ''}
 
 
 def build_plan(level, count=SESSION_COUNT):
@@ -131,17 +162,15 @@ def build_plan(level, count=SESSION_COUNT):
             unit_label = f'مرور پایان‌ترم ({"، ".join(units) or unit_label})'
         else:
             keys = _ORDER[(no - 1) % len(_ORDER)]
-        unit_idx = min((no - 1) * max(len(units), 1) // count, max(len(units), 1) - 1) if units else 0
-        (g_title, g_examples), (v_title, v_words) = pick(info['age_group'], info['level_frac'], unit_idx)
         items = []
         for k in keys:
             title_k, text_k, steps_k, submit_k, minutes_k = by_key[k]
             item = {'skill': title_k, 'text': text_k.format(unit=unit_label),
                     'steps': [t.format(unit=unit_label) for t in steps_k], 'submit': submit_k, 'minutes': minutes_k}
             if k == 'grammar':
-                item.update(title=g_title, examples=g_examples)
+                item['title'] = f'قاعدهٔ گرامری {unit_label}'
             elif k == 'vocab':
-                item.update(title=v_title, words=v_words)
+                item['title'] = f'واژگان {unit_label}'
             items.append(item)
         homework = (f'تکلیف سایت/اپ آموزشی (حدود ۱۰ دقیقه): وارد حساب خودت در سایت شو، تمرین‌های بخش {unit_label} '
                     f'(کتاب {info["book"] or "درسی"}) را کامل کن و پیش از جلسهٔ بعد نتیجه را به استاد نشان بده.')

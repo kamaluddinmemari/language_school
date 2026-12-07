@@ -62,7 +62,7 @@ def serialize(w, with_archive=False, memo=None, with_delivery=False):
         'quiz2_done': s.quiz2_done, 'quiz2_score': s.quiz2_score,
     } for s in w.sessions.all()]
     parent_calls = [{
-        'session_no': c.session_no, 'at': jal_dt(c.called_at),
+        'session_no': c.session_no, 'at': jal_dt(c.called_at), 'no_answer': c.no_answer,
         'by': c.called_by.get_full_name().strip() if c.called_by_id else '',
     } for c in w.calls.select_related('called_by').all()]
     latest = sessions[-1]['score'] if sessions else None
@@ -467,6 +467,6 @@ class WeakStudentParentCallView(APIView):
             if result and result.exercises_done:
                 result.exercises_done = False
                 result.save(update_fields=['exercises_done', 'recorded_at'])
-        WeakStudentParentCall.objects.create(weak=weak, session_no=session_no, called_by=request.user)
+        WeakStudentParentCall.objects.create(weak=weak, session_no=session_no, called_by=request.user, no_answer=bool(request.data.get('no_answer')))
         weak = WeakStudent.objects.select_related('student', 'term', 'class_slot').prefetch_related('sessions', 'deliveries', 'calls__called_by').get(pk=pk)
         return Response(serialize(weak, with_delivery=True))

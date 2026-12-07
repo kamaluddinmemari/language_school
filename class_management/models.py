@@ -78,6 +78,7 @@ class Term(models.Model):
         help_text='تاریخ شروع پیش‌ثبت‌نام این ترم؛ از همین تاریخ و به‌مدت یک هفته، این ترم «ترم جاری» حساب می‌شود (معیار اصلی انتخاب ترم)',
     )
     created_at = models.DateTimeField(auto_now_add=True)
+    missed_exam_archived_at = models.DateTimeField(null=True, blank=True, help_text='زمان انتقال خودکار فهرست آزمون‌نداده‌ها به بایگانی پس از ثبت نتیجهٔ تماس همهٔ ردیف‌ها')
 
     PRE_REGISTRATION_DAYS = 7
 
@@ -1348,11 +1349,44 @@ class WeakStudentDelivery(models.Model):
 
 
 class WeakStudentParentCall(models.Model):
-    """ثبت خودکار تاریخ و ساعت تماس با والدین بعد از «تحویل نشد»."""
+    """ثبت تاریخ و ساعت و نتیجهٔ تماس با والدین بعد از «تحویل نشد»."""
     weak = models.ForeignKey(WeakStudent, on_delete=models.CASCADE, related_name='calls')
     session_no = models.PositiveSmallIntegerField()
     called_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    no_answer = models.BooleanField(default=False)
     called_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         ordering = ['called_at']
+
+
+class MissedExamFollowup(models.Model):
+    """فهرست دستی دانش‌آموزانی که آزمون نداده‌اند و پیگیری تماس آن‌ها."""
+    AGE_GROUPS = [('kids', 'کودکان'), ('teen', 'نوجوانان'), ('adult', 'بزرگسالان')]
+    EXAM_TYPES = [('midterm', 'میان‌ترم'), ('final', 'پایان‌ترم'), ('writing1', 'Writing 1'), ('writing2', 'Writing 2'), ('oral', 'Oral')]
+    term = models.ForeignKey(Term, on_delete=models.CASCADE, related_name='missed_exam_followups')
+    student = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='missed_exam_followups')
+    row_number = models.PositiveIntegerField(default=1)
+    first_name = models.CharField(max_length=150, blank=True, default='')
+    last_name = models.CharField(max_length=150)
+    national_code = models.CharField(max_length=32, blank=True, default='')
+    phone = models.CharField(max_length=32, blank=True, default='')
+    non_attendance_reason = models.TextField(blank=True, default='')
+    level = models.CharField(max_length=40)
+    age_group = models.CharField(max_length=10, choices=AGE_GROUPS)
+    exam_type = models.CharField(max_length=12, choices=EXAM_TYPES)
+    exam_types = models.JSONField(default=list, blank=True)
+    assigned_to = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    completed = models.BooleanField(default=False)
+    no_answer = models.BooleanField(default=False)
+    respondent_name = models.CharField(max_length=150, blank=True, default='')
+    contacted_at = models.DateTimeField(null=True, blank=True)
+    completed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    updated_at = models.DateTimeField(auto_now=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['row_number', 'id']
+
+    def __str__(self):
+        return f'{self.row_number}. {self.last_name} — {self.level} — {self.exam_type}'

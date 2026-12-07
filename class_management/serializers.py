@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import ClassSlot, ClassSlotEnrollment, TuitionSetting, DiscountedPerson, LevelRenewalApproval, Term, TermHoliday, OnlineCourse, OnlineCourseEnrollment, PaymentSettings, ClassAttendance, OnlineCourseActionRequest
+from .models import ClassSlot, ClassSlotEnrollment, TuitionSetting, DiscountedPerson, LevelRenewalApproval, Term, TermHoliday, OnlineCourse, OnlineCourseEnrollment, PaymentSettings, ClassAttendance, OnlineCourseActionRequest, WeakStudent
 from level_tests.models import LevelTest
 
 
@@ -200,6 +200,7 @@ class ClassSlotEnrollmentSerializer(serializers.ModelSerializer):
     needs_follow_up_label = serializers.SerializerMethodField()
     student_name_color = serializers.SerializerMethodField()
     student_row_color = serializers.SerializerMethodField()
+    is_weak = serializers.SerializerMethodField()
 
     def get_needs_follow_up(self, obj):
         return bool(
@@ -218,6 +219,9 @@ class ClassSlotEnrollmentSerializer(serializers.ModelSerializer):
     def get_student_row_color(self, obj):
         return '#e9ecef' if self.get_needs_follow_up(obj) else '#ffffff'
 
+    def get_is_weak(self, obj):
+        return bool(getattr(obj, 'is_weak', False))
+
     class Meta:
         model = ClassSlotEnrollment
         fields = [
@@ -227,7 +231,7 @@ class ClassSlotEnrollmentSerializer(serializers.ModelSerializer):
             'tuition_amount', 'discount_percent', 'pos_reference_code', 'receipt_image',
             'self_enrolled', 'payment_verified', 'is_carryover', 'carryover_confirmed',
             'carried_from_term', 'needs_follow_up', 'needs_follow_up_label', 'student_name_color',
-            'student_row_color', 'created_at', 'created_at_jalali',
+            'student_row_color', 'is_weak', 'created_at', 'created_at_jalali',
         ]
         read_only_fields = ['id', 'created_at', 'is_carryover', 'carryover_confirmed', 'carried_from_term', 'needs_follow_up']
 

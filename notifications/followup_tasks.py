@@ -49,7 +49,7 @@ def _terms():
 
 
 def _desired():
-    from class_management.models import ClassSurveyResponse, DropoutExtractFollowUp
+    from class_management.models import ClassSurveyResponse, DropoutExtractFollowUp, MissedExamFollowup
     from class_management.carryover import registered_national_codes
     from leads.models import Debtor, EmployeeFollowupDeadlineRule, NewLead, UnregisteredStudent
     kinds = EmployeeFollowupDeadlineRule.FollowupType
@@ -70,6 +70,7 @@ def _desired():
             (kinds.CONSECUTIVE_DROPOUTS, term, _counts(DropoutExtractFollowUp.objects.filter(term_id=term.pk).exclude(not_coming=True).exclude(
                 national_code__in=registered_national_codes(term.pk)))),
             (kinds.CLASS_SURVEY, term, _counts(ClassSurveyResponse.objects.filter(survey_list__term_id=term.pk))),
+            (kinds.MISSED_EXAM, term, _counts(MissedExamFollowup.objects.filter(term_id=term.pk))),
         ]
         rule = rules.get((term.pk, kinds.GRADUATE_INFORMATION))
         groups.append((kinds.GRADUATE_INFORMATION, term, {user.pk: 0 for user in rule.assigned_employees.all()} if rule else {}))
@@ -93,6 +94,7 @@ def _desired():
         local_due = timezone.localtime(due) if due else None
         desired[f'{PREFIX}{kind}:{term.pk if term else 0}'] = {
             'title': title[:180], 'body': body,
+            'link_url': f'/missed-exam-followups?term_id={term.pk}' if kind == kinds.MISSED_EXAM.value and term else '/employee-followups',
             'end_date': local_due.date() if local_due else None, 'end_time': local_due.time().replace(microsecond=0) if local_due else None,
         }
     return desired
@@ -110,7 +112,11 @@ def delete_generated_task(task):
 def delete_followup_notices(label, employee_ids=None):
     """حذف پیام‌های اطلاع‌رسانیِ ارجاع‌شده برای نوع پیگیری مشخص، بدون لمس کارهای دستی."""
     from .models import DailyTask
-    qs = DailyTask.objects.filter(source_key=NOTICE_KEY, title=f'ارجاع جدید: {label}'[:180])
+    from django.db.models import Q
+    # پیام‌های قدیمی با عنوان ثابت و پیام‌های جدید (عنوان قابل‌ویرایش) با کلید حاوی نام بخش پیدا می‌شوند.
+    qs = DailyTask.objects.filter(
+        Q(source_key=NOTICE_KEY, title=f'ارجاع جدید: {label}'[:180]) | Q(source_key=f'{NOTICE_KEY}:{label}'[:80])
+    )
     if employee_ids is not None:
         ids = {int(value) for value in employee_ids if value}
         if not ids:
@@ -143,12 +149,12 @@ def sync_followup_tasks(force=False):
                 task = existing.pop(key, None)
                 if task is None:
                     DailyTask.objects.create(
-                        title=spec['title'], body=spec['body'], link_label='اینجا', link_url='/employee-followups',
+                        title=spec['title'], body=spec['body'], link_label='اینجا', link_url=spec['link_url'],
                         start_date=timezone.localdate(), end_date=spec['end_date'], end_time=spec['end_time'],
                         show_body_with_title=True, is_active=True, is_starred=True, source_key=key,
                     )
                     continue
-                changed = [field for field in ('title', 'body', 'end_date', 'end_time') if getattr(task, field) != spec[field]]
+                changed = [field for field in ('title', 'body', 'link_url', 'end_date', 'end_time') if getattr(task, field) != spec[field]]
                 if changed:
                     for field in changed:
                         setattr(task, field, spec[field])
@@ -183,8 +189,12 @@ def upcoming_followup_deadline_alerts():
             if preview.mode == preview.Mode.TERM_SESSION:
                 preview.reference_slot = future.class_slots.order_by('id').first()
             candidates.append(preview)
+    from leads.models import EmployeeFollowupPause
+    paused = set(EmployeeFollowupPause.objects.values_list('term_id', 'followup_type'))
     labels = dict(EmployeeFollowupDeadlineRule.FollowupType.choices)
     for rule in candidates:
+        if (rule.term_id, rule.followup_type) in paused:
+            continue  # پیگیریِ موقتاً غیرفعال هشدار تولید نمی‌کند
         due = rule.resolved_deadline_at()
         if not due or not rule.alert_enabled:
             continue

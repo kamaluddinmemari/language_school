@@ -36,12 +36,14 @@ from .views import (
     TeacherCompensationReportView,
     TermRetentionFollowUpView, LevelProgressionSkipReportView,
 )
+from .missed_exam import MissedExamFollowupView
 from .survey import (
     SurveyAssignView, SurveyRepairView, SurveyDeadlineAlertsView, SurveyDeadlineView, SurveyDeadlinesView,
     SurveyListView, SurveyResponseView, TeacherSurveyResultsView, SurveyReportExcelView, SurveyReportView, SurveyTeacherExcelView, SurveyQuestionView,
 )
 
 urlpatterns = [
+    path('class-management/missed-exams/', MissedExamFollowupView.as_view(), name='missed_exam_followups'),
     path('class-management/slots/', ClassSlotListView.as_view(), name='class_slot_list'),
     path('class-management/slots/<int:pk>/', ClassSlotDetailView.as_view(), name='class_slot_detail'),
     path('class-management/slots/<int:pk>/confirm-teacher/', ConfirmSlotTeacherView.as_view(), name='class_slot_confirm_teacher'),
