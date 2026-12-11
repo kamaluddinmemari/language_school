@@ -1606,7 +1606,7 @@ class StaffCredentialsDetailView(APIView):
 
 
 FORM_ARCHIVE_ROLES = {'admin', 'office', 'employee', 'evaluator'}
-FORM_ARCHIVE_TYPES = {'disciplinary', 'refund', 'certificate', 'employee_certificate'}
+FORM_ARCHIVE_TYPES = {'disciplinary', 'refund', 'certificate', 'employee_certificate', 'late', 'early_leave'}
 
 
 def _form_archive_payload(request, archive):
@@ -1819,6 +1819,31 @@ class FormArchiveListCreateView(APIView):
             removed = _remove_refunded_student_from_class(data)
             payload['removed_from_classes'] = removed
         return Response(payload, status=status.HTTP_201_CREATED)
+
+
+class FormArchivePrintTemplatesView(APIView):
+    """الگوی چاپ فرم‌های مستقل تأخیر و تعجیل؛ هر فرم ۱۰×۱۵ سانتی‌متر است."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        if request.user.role not in FORM_ARCHIVE_ROLES:
+            return Response({'error': 'دسترسی ندارید'}, status=status.HTTP_403_FORBIDDEN)
+        common = {
+            'size_cm': {'width': 10, 'height': 15},
+            'fields': ['نام', 'نام خانوادگی', 'سطح', 'نام استاد'],
+            'number_field': 'شماره فرم',
+            'archive_fields': ['شماره بایگانی', 'تاریخ بایگانی', 'ساعت بایگانی', 'مهر و امضای تأیید'],
+            'cut_marks': True,
+        }
+        return Response({
+            'page': {'paper': 'A4', 'orientation': 'landscape', 'columns': 2, 'rows': 1, 'forms_per_page': 2},
+            'templates': [
+                {**common, 'document_type': 'late', 'title': 'فرم تأخیر',
+                 'text': 'دانش‌آموز با اجازهٔ مسئول، اجازهٔ ورود به کلاس را دارد.'},
+                {**common, 'document_type': 'early_leave', 'title': 'فرم تعجیل',
+                 'text': 'دانش‌آموز با اجازهٔ مسئول، اجازهٔ خروج از کلاس در ساعت مشخص‌شده را دارد.'},
+            ],
+        })
 
 
 class FormArchiveDetailView(APIView):

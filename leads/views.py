@@ -15,6 +15,7 @@ from .serializers import (
 )
 from accounts.menu_permissions import can_edit_menu
 from level_tests.models import LevelTest, StandardLevel
+from class_management.teacher_status import teacher_display as _teacher_display
 
 
 def duplicate_warning(queryset, identity_key, term):
@@ -130,7 +131,7 @@ def _registered_class_map(leads):
             result[lead.id] = {
                 'class_slot': slot.id, 'number': slot.number, 'level': slot.assigned_level or '',
                 'day': slot.get_day_type_display() if slot.day_type else '',
-                'time_slot': slot.time_slot or '', 'teacher': slot.teacher_name or '',
+                'time_slot': slot.time_slot or '', 'teacher': _teacher_display(slot),
                 'term_title': slot_term.title if slot_term else '',
             }
         except Exception as exc:
@@ -947,13 +948,11 @@ class UnregisteredStudentStatsView(APIView):
         from class_management.carryover import _tuition_for_level
         from class_management.models import ClassSlotEnrollment
 
-        level_price = {}  # شهریهٔ هر سطح فقط یک‌بار محاسبه شود
+        level_price = {}  # شهریهٔ ترم هر فرد یک‌بار محاسبه شود
 
         def potential_price(s):
-            # اگر برای خود فرد مبلغ شهریه ثبت شده باشد همان مبلغ قطعیِ مبنای
-            # آمار است؛ تعرفهٔ سطح فقط برای ردیف‌هایی استفاده می‌شود که مبلغ
-            # اختصاصی ندارند. به این ترتیب تغییر تعرفه یا latest_level جمع را
-            # برای افراد دارای مبلغ ثبت‌شده تغییر نمی‌دهد.
+            # مبلغ ثبت‌شدهٔ واقعی در آمار حفظ می‌شود؛ برای ردیف‌های بدون مبلغ،
+            # تعرفهٔ ترم همان فرد از تنظیمات ترم دریافت می‌شود.
             try:
                 stored = max(int(s.tuition_price or 0), 0)
                 if stored > 0:
@@ -962,10 +961,12 @@ class UnregisteredStudentStatsView(APIView):
                 pass
             try:
                 level = s.latest_level or s.class_level
-                if level not in level_price:
-                    level_price[level] = int(_tuition_for_level(level) or 0)
-                if level_price[level] > 0:
-                    return level_price[level]
+                term = getattr(s, 'term', None)
+                key = (getattr(s, 'term_id', None), level)
+                if key not in level_price:
+                    level_price[key] = int(_tuition_for_level(level, term) or 0)
+                if level_price[key] > 0:
+                    return level_price[key]
             except Exception:
                 pass
             return int(s.tuition_price or 0)
@@ -1016,12 +1017,14 @@ class UnregisteredStudentStatsView(APIView):
 
                 seen_students.add(student.pk)
                 level = str(enrollment.class_slot.assigned_level or student.latest_level or '').strip()
-                if level not in level_price:
+                term = enrollment.class_slot.term
+                key = (getattr(term, 'id', None), level)
+                if key not in level_price:
                     try:
-                        level_price[level] = max(int(_tuition_for_level(level) or 0), 0)
+                        level_price[key] = max(int(_tuition_for_level(level, term) or 0), 0)
                     except Exception:
-                        level_price[level] = 0
-                total += level_price[level]
+                        level_price[key] = 0
+                total += level_price[key]
             return len(seen_students), total
 
         realized_registered_count, realized_registered_tuition = realized_tuition_by_registered_level()
@@ -1192,7 +1195,7 @@ class DebtorListView(generics.ListCreateAPIView):
         data.pop('confirm_new_term', None)
         data.pop('confirm_merge', None)
         data.pop('national_code', None)
-        # کلاسی که فرد در آن قرار دارد: سطح، (و در نبود مبلغ) شهریه‌ی همان سطح و شماره‌ی کلاس خودکار پر می‌شود
+        # کلاسی که فرد در آن قرار دارد: سطح، (و در نبود مبلغ) شهریهٔ ترم و شمارهٔ کلاس خودکار پر می‌شود
         class_slot_id = data.pop('class_slot', None)
         if isinstance(class_slot_id, list):
             class_slot_id = class_slot_id[0] if class_slot_id else None
@@ -1205,7 +1208,7 @@ class DebtorListView(generics.ListCreateAPIView):
             data['class_level'] = source_slot.assigned_level or data.get('class_level') or ''
             if not data.get('term') and source_slot.term_id:
                 data['term'] = source_slot.term_id
-        # مبلغ خالی فقط برای بدهیِ «شهریه» خودکار از روی سطح پر می‌شود؛ بدهی کتاب/سایر موارد هرگز شهریه نمی‌گیرد.
+        # مبلغ خالی فقط برای بدهیِ «شهریه» خودکار از روی تعرفهٔ ترم پر می‌شود؛ بدهی کتاب/سایر موارد هرگز شهریه نمی‌گیرد.
         auto_flag = str(data.pop('auto_tuition', '')).strip().lower()
         desc_text = str(data.get('description') or '')
         non_tuition_words = ('کتاب', 'جزوه', 'جریمه', 'غیبت', 'ثبت‌نام‌نشده')
@@ -1217,7 +1220,9 @@ class DebtorListView(generics.ListCreateAPIView):
             auto_tuition = not any(w in desc_text for w in non_tuition_words)
         if auto_tuition and (not str(data.get('debt_amount') or '').strip() or str(data.get('debt_amount')).strip() == '0'):
             from class_management.carryover import _tuition_for_level
-            data['debt_amount'] = _tuition_for_level(data.get('class_level'))
+            from class_management.models import Term
+            debt_term = source_slot.term if source_slot and source_slot.term_id else Term.objects.filter(pk=data.get('term')).first()
+            data['debt_amount'] = _tuition_for_level(data.get('class_level'), debt_term)
         data['phone'] = str(data.get('phone') or '').strip()
         term = data.get('term') or get_current_term()
         if term is not None and not hasattr(term, 'pk'):
@@ -1528,16 +1533,8 @@ def _register_class_options(term_id, student, level_hint, gray_slot_ids, gender_
         else:
             others.append(slot)
     rest = (same_level + progressive_others) if progressive_levels and current_standard else (same_level if (target_level and (same_level or suggested)) else (same_level + others))
-    from class_management.models import TuitionSetting, infer_age_group_from_level
-    tuition_cache = {}
-
     def slot_tuition(slot):
-        lvl = str(slot.assigned_level or '').strip()
-        if lvl not in tuition_cache:
-            age = infer_age_group_from_level(lvl) if lvl else ''
-            st = TuitionSetting.objects.filter(level=lvl, age_group=age).first() if lvl and age else None
-            tuition_cache[lvl] = st.amount if st else 0
-        return tuition_cache[lvl]
+        return slot.term.tuition_for_registration() if slot.term_id else 0
 
     ordered = [(sl, 'suggested') for sl in suggested] + [(sl, 'other') for sl in rest]
     if progressive_levels and current_standard:

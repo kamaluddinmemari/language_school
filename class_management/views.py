@@ -19,7 +19,7 @@ from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.permissions import IsAuthenticated
 import jdatetime
-from .models import ClassSlot, ClassSlotEnrollment, TuitionSetting, DiscountedPerson, EnrollmentRefund, WalletTransaction, infer_age_group_from_level, _jalali, LevelRenewalApproval, Term, TermHoliday, TermRetentionFollowUp, OnlineCourse, OnlineCourseEnrollment, PaymentSettings, ClassAttendance, OnlineCourseActionRequest, GraduatedStudentInfo, GraduateSafirArchive, GraduateSafirArchiveFolder, WeakStudent
+from .models import ClassSlot, ClassSlotEnrollment, DiscountedPerson, EnrollmentRefund, WalletTransaction, infer_age_group_from_level, _jalali, LevelRenewalApproval, Term, TermHoliday, TermRetentionFollowUp, OnlineCourse, OnlineCourseEnrollment, PaymentSettings, ClassAttendance, OnlineCourseActionRequest, GraduatedStudentInfo, GraduateSafirArchive, GraduateSafirArchiveFolder, WeakStudent
 from .models import THREE_DAY_TIME_SLOTS, THURSDAY_MORNING_SLOT, THURSDAY_EVENING_SLOT, FRIDAY_SLOT, FRIDAY_MORNING_SLOT, FRIDAY_EVENING_SLOT
 
 # QR و جلسات استادان فعلاً غیرفعال هستند؛ نبودن مدل‌های این بخش‌ها نباید مانع اجرای ترم و کلاس شود.
@@ -34,7 +34,7 @@ from .serializers import (
     ClassSlotSerializer, AllocateClassesSerializer, ConfirmOverflowSerializer,
     TransferSurplusSerializer, SpinOffSurplusSerializer,
     BulkCreatePhysicalClassesSerializer, EnrollStudentSerializer, ClassSlotEnrollmentSerializer,
-    TuitionSettingSerializer, DiscountedPersonSerializer, RefundEnrollmentSerializer, TransferEnrollmentSerializer,
+    DiscountedPersonSerializer, RefundEnrollmentSerializer, TransferEnrollmentSerializer,
     SplitClassSerializer, LevelRenewalApprovalSerializer, TermSerializer, TermHolidaySerializer,
     OnlineCourseSerializer, OnlineCourseEnrollmentSerializer, OnlineCourseEnrollSerializer, PaymentSettingsSerializer,
     ClassAttendanceSerializer, OnlineCourseTransferSerializer, OnlineCourseActionRequestSerializer,
@@ -46,6 +46,8 @@ from .allocation import allocate_classes
 from .disciplinary import disciplinary_guard
 from .carryover import sync_carryover_followup_list, create_awaiting_debtor, finalize_registration, register_student_in_slot, gray_enrollments
 from .attendance import DEFAULT_SESSION_COUNT, jalali_date, roster_attendance_payload, session_date_and_sub, session_dates_for_slot, term_holiday_warnings_for_slot
+from .teacher_status import teacher_display as _teacher_display
+from core.excel_font import apply_excel_font
 
 # منسوخ — از تنظیمات دسترسی (accounts.menu_permissions.can_edit_menu) جایگزین شد.
 # فقط برای مرجع/سازگاری با کد قدیمی نگه داشته شده؛ جایی از این فایل استفاده نمی‌شود.
@@ -1419,7 +1421,7 @@ class GraduatedStudentsView(APIView):
                 'first_name': student.first_name or '', 'last_name': student.last_name or '',
                 'first_name_en': '', 'last_name_en': '',  # نام انگلیسی پیشنهاد/حدس زده نمی‌شود؛ فقط دستی وارد می‌شود
                 'father_name': student.father_name or '', 'national_code': student.national_code or '',
-                'phone': student.phone or '', 'level': level, 'teacher': slot.teacher_name or '',
+                'phone': student.phone or '', 'level': level, 'teacher': _teacher_display(slot),
                 'email': getattr(student, 'email', '') or '',
                 'gender': student.gender or '', 'age_group': age_group, 'next_term': next_term,
                 'class_gender': slot.gender or '',
@@ -1984,7 +1986,7 @@ class StudentClassSearchView(APIView):
 
         rows = []
         weak_student_ids = set(WeakStudent.objects.filter(
-            term=term, status=WeakStudent.Status.ACTIVE,
+            status=WeakStudent.Status.ACTIVE,  # در هر ترمی ثبت شده باشد، تا وقتی در فهرست ضعیف‌هاست علامت می‌ماند
             student_id__in=enrollments.values('student_id'),
         ).values_list('student_id', flat=True))
         for enrollment in enrollments.order_by('student__last_name', 'student__first_name', 'class_slot__number')[:self.MAX_ROWS]:
@@ -2003,7 +2005,7 @@ class StudentClassSearchView(APIView):
                 'class_number': slot.number,
                 'day': slot.day_type_display,
                 'time': slot.time_slot or '',
-                'teacher': slot.teacher_name or '',
+                'teacher': _teacher_display(slot),
                 'slot_id': slot.id,
                 'payment_verified': enrollment.payment_verified,
                 'is_weak': student.id in weak_student_ids,
@@ -2264,8 +2266,11 @@ class ClassSlotEnrollView(APIView):
         # ظرفیت (capacity) را از فرم ویرایش کلاس بالا/پایین می‌برد؛ وضعیت «مازاد» هم مثل
         # همیشه فقط به‌صورت برچسب اطلاع‌رسانی روی کارت کلاس نمایش داده می‌شود.
 
-        tuition_amount = data['tuition_amount']
+        if not slot.term_id:
+            return Response({'error': 'برای ثبت‌نام باید ابتدا یک ترم با شهریهٔ تعریف‌شده به کلاس اختصاص دهید'}, status=status.HTTP_400_BAD_REQUEST)
         discount_percent = data.get('discount_percent', 0)
+        base_tuition = slot.term.tuition_for_registration()
+        tuition_amount = (base_tuition * (100 - discount_percent) + 50) // 100
 
         # پرداخت از کیف پول — قبل از ثبت، موجودی کافی چک می‌شود
         if data['payment_method'] == ClassSlotEnrollment.PaymentMethod.WALLET:
@@ -2375,10 +2380,9 @@ class ClassSlotExcelImportView(APIView):
     def _class_tariff(slot):
         level = str(slot.assigned_level or '').strip()
         age_group = infer_age_group_from_level(level) if level else ''
-        setting = TuitionSetting.objects.filter(level=level, age_group=age_group).first() if level and age_group else None
-        if not setting:
-            return None, level, age_group, 'برای سطح این کلاس شهریهٔ مصوب تعریف نشده است؛ ابتدا سطح و شهریهٔ کلاس را بررسی کنید.'
-        return setting.amount, level, age_group, ''
+        if not slot.term_id:
+            return None, level, age_group, 'برای کلاس ترمیک، ابتدا ترم و شهریهٔ آن را تعریف کنید.'
+        return slot.term.tuition_for_registration(), level, age_group, ''
 
     # وضعیت‌هایی که فقط با تایید صریح مدیر قابل ثبت‌اند. موارد زیر هرگز قابل ثبت نیستند، حتی با تایید مدیر:
     # ثبت‌نام تکراری (همین کلاس یا کلاس دیگری در همین ترم)، عدم تطابق جنسیت، و خطاهای ساختاری کد ملی/نام/تلفن.
@@ -2874,9 +2878,9 @@ class ClassSlotRosterView(generics.ListAPIView):
         ).filter(
             Q(is_carryover=False) | Q(carryover_confirmed=True)
         ).exclude(class_slot_id=OuterRef('class_slot_id'))
+        # علامت ◆ مربوط به شخص است، نه کلاسِ زمان ثبت: تا وقتی در فهرست ضعیف‌ها (فعال) است در ترم‌ها/کلاس‌های بعدی هم می‌ماند.
         active_weak_student = WeakStudent.objects.filter(
             student_id=OuterRef('student_id'),
-            class_slot_id=OuterRef('class_slot_id'),
             status=WeakStudent.Status.ACTIVE,
         )
         return ClassSlotEnrollment.objects.filter(
@@ -3709,6 +3713,8 @@ class TermEnrollmentTimelineView(APIView):
         # دانش‌آموز یکتا با ثبت‌نام تاییدشده و انتقالِ قطعی.
         term_by_id = {item.id: item for item in timeline_terms}
         roster_by_person = {}
+        person_tuition = {}
+        person_online = {}
         people_by_date = {}
         level_names = set()
         confirmed_enrollments = ClassSlotEnrollment.objects.filter(
@@ -3736,6 +3742,9 @@ class TermEnrollmentTimelineView(APIView):
                 )
             level = (enrollment.class_slot.assigned_level or '').strip() or 'بدون سطح'
             gender = student.gender if student.gender in ('female', 'male') else 'unknown'
+            person_tuition[person_key] = person_tuition.get(person_key, 0) + int(enrollment.tuition_amount or 0)
+            if enrollment.self_enrolled:
+                person_online[person_key] = True
             previous = roster_by_person.get(person_key)
             if previous is None or registered_at < previous['registered_at']:
                 roster_by_person[person_key] = {
@@ -3749,10 +3758,13 @@ class TermEnrollmentTimelineView(APIView):
                 people_by_date.setdefault(registered_date, {}).setdefault(series_key, {
                     'level': person['level'], 'gender': person['gender'],
                 })
-        summary = {'total': 0, 'female': 0, 'male': 0, 'unknown': 0, 'by_level': {}, 'by_level_gender': {}}
-        for person in roster_by_person.values():
+        summary = {'total': 0, 'female': 0, 'male': 0, 'unknown': 0, 'by_level': {}, 'by_level_gender': {}, 'online_total': 0, 'income_total': 0}
+        for person_key, person in roster_by_person.items():
             level, gender = person['level'], person['gender']
             summary['total'] += 1
+            summary['income_total'] += person_tuition.get(person_key, 0)
+            if person_online.get(person_key):
+                summary['online_total'] += 1
             summary[gender] += 1
             summary['by_level'][level] = summary['by_level'].get(level, 0) + 1
             summary['by_level_gender'].setdefault(level, {'female': 0, 'male': 0, 'unknown': 0})[gender] += 1
@@ -4085,7 +4097,7 @@ class LevelProgressionSkipReportView(APIView):
                             'class_number': str(current_slot.number),
                             'day': current_slot.day_type_display,
                             'time_slot': current_slot.time_slot or '—',
-                            'teacher': current_slot.teacher_name or '—',
+                            'teacher': _teacher_display(current_slot) or '—',
                         })
                     current_level_key = _normalize_level(current_slot.assigned_level)
                     current_position = level_positions.get(current_level_key)
@@ -4194,6 +4206,7 @@ class LevelProgressionSkipReportView(APIView):
             sheet.page_setup.fitToWidth = 1
             sheet.page_setup.fitToHeight = 0
             sheet.sheet_properties.pageSetUpPr.fitToPage = True
+            apply_excel_font(workbook)
             buffer = io.BytesIO()
             workbook.save(buffer)
             response = HttpResponse(
@@ -4255,6 +4268,7 @@ class TermRetentionFollowUpView(APIView):
             'time_slot': slot.time_slot,
             'level': slot.assigned_level,
             'teacher_name': slot.teacher_name or '',
+            'teacher_display': _teacher_display(slot),
             'gender': slot.gender,
             'gender_display': slot.get_gender_display(),
             'is_online': slot.is_online,
@@ -4554,11 +4568,8 @@ MAX_LEVELS_NEEDING_RETEST = {'i5', 'teen15', 'teen 15'}  # آخرین سطح ک�
 
 
 def class_tariff_amount(slot):
-    """شهریه‌ی مصوب سطح کلاس (۰ اگر تعریف نشده)."""
-    level = str(slot.assigned_level or '').strip()
-    age_group = infer_age_group_from_level(level) if level else ''
-    setting = TuitionSetting.objects.filter(level=level, age_group=age_group).first() if level and age_group else None
-    return setting.amount if setting else 0
+    """شهریهٔ مصوب کلاس بر اساس تعرفهٔ ترم و تاریخ جاری."""
+    return slot.term.tuition_for_registration() if slot.term_id else 0
 
 
 def tuition_difference(enrollment, target):
@@ -4568,10 +4579,10 @@ def tuition_difference(enrollment, target):
     """
     paid = int(enrollment.tuition_amount or 0)
     target_base = class_tariff_amount(target)
-    target_due = round(target_base * (100 - int(enrollment.discount_percent or 0)) / 100)
+    target_due = (target_base * (100 - int(enrollment.discount_percent or 0)) + 50) // 100
     diff = target_due - paid if target_base else 0
     if not target_base:
-        message = 'شهریه‌ی سطح کلاس مقصد تعریف نشده است؛ اختلاف شهریه قابل محاسبه نیست'
+        message = 'شهریهٔ ترم کلاس مقصد تعریف نشده است؛ اختلاف شهریه قابل محاسبه نیست'
     elif diff > 0:
         message = f'⚠ شهریه‌ی کلاس مقصد {diff:,} تومان بیشتر از مبلغ پرداختی است ({paid:,} ← {target_due:,}) — مابه‌التفاوت باید از فرد دریافت شود'
     elif diff < 0:
@@ -4713,11 +4724,9 @@ def _compute_level_suggestion(student):
         eligible = _classes_matching_level(level, student.gender)
 
     age_group = infer_age_group_from_level(level)
-    base_tuition = None
-    if level and age_group:
-        setting = TuitionSetting.objects.filter(level=level, age_group=age_group).first()
-        if setting:
-            base_tuition = setting.amount
+    from .models import get_latest_term_for_pre_registration
+    current_term = get_latest_term_for_pre_registration()
+    base_tuition = current_term.tuition_for_registration() if current_term else None
 
     existing_discount = DiscountedPerson.objects.filter(student=student).order_by('-updated_at').first()
     discount_percent = existing_discount.discount_percent if existing_discount else 0
@@ -4767,6 +4776,9 @@ class DirectEnrollSuggestionsView(APIView):
         has_current_level = bool(info['level'])
         current_level = info['level']
         term_id = request.query_params.get('term_id') or None
+        from .models import get_latest_term_for_pre_registration
+        selected_term = Term.objects.filter(pk=term_id).first() if term_id else get_latest_term_for_pre_registration()
+        info['base_tuition'] = selected_term.tuition_for_registration() if selected_term else None
         # سطح فعلی فرد → پیشنهاد اصلی «سطح بعدی»؛ بدون سطح فعلی → پیشنهاد اصلی همان سطحی که مدیر انتخاب کرده
         plan_level = manual_level or current_level
         as_target = bool(manual_level) and not has_current_level
@@ -4775,8 +4787,6 @@ class DirectEnrollSuggestionsView(APIView):
         if manual_level:
             info['level'] = manual_level
             info['age_group'] = infer_age_group_from_level(manual_level)
-            setting = TuitionSetting.objects.filter(level=manual_level, age_group=info['age_group']).first()
-            info['base_tuition'] = setting.amount if setting else None
             info['needs_retest'] = False
             info['retest_reason'] = ''
             info['source'] = 'manual'
@@ -4903,8 +4913,7 @@ class SelfEnrollView(APIView):
             return Response({'error': 'اعتبار سطح شما (بیش از ۶۰ روز) منقضی شده — باید تعیین‌سطح مجدد بدهید یا منتظر تایید مدیر آموزش بمانید'}, status=status.HTTP_400_BAD_REQUEST)
 
         age_group = infer_age_group_from_level(slot.assigned_level)
-        setting = TuitionSetting.objects.filter(level=slot.assigned_level, age_group=age_group).first() if slot.assigned_level else None
-        base_tuition = setting.amount if setting else 0
+        base_tuition = slot.term.tuition_for_registration() if slot.term_id else 0
         existing_discount = DiscountedPerson.objects.filter(student=student).order_by('-updated_at').first()
         discount_percent = existing_discount.discount_percent if existing_discount else 0
         tuition_amount = round(base_tuition * (100 - discount_percent) / 100)
@@ -5084,8 +5093,7 @@ class LevelRenewalApprovalDecideView(APIView):
 
 class TuitionSuggestionView(APIView):
     """
-    GET: بعد از انتخاب دانش‌آموز در فرم ثبت‌نام — شهریه‌ی پیشنهادی (بر اساس سطح این کلاس و گروه
-    سنیِ آخرین تعیین‌سطحِ تکمیل‌شده‌ی دانش‌آموز)، موجودی فعلی کیف پولش، و درصد تخفیف قبلی‌اش
+    GET: بعد از انتخاب دانش‌آموز در فرم ثبت‌نام — شهریهٔ ترم برای تاریخ جاری، موجودی فعلی کیف پول، و درصد تخفیف قبلی
     (اگر قبلاً در «افراد دارای تخفیف» ثبت شده) را برمی‌گرداند.
     """
     permission_classes = [IsAuthenticated]
@@ -5116,11 +5124,7 @@ class TuitionSuggestionView(APIView):
         # قطعاً متعلق به یک گروه سنی مشخص است (رفع باگ «شهریه‌ای تعریف نشده»)
         age_group = infer_age_group_from_level(level)
 
-        base_tuition = None
-        if level and age_group:
-            setting = TuitionSetting.objects.filter(level=level, age_group=age_group).first()
-            if setting:
-                base_tuition = setting.amount
+        base_tuition = slot.term.tuition_for_registration() if slot.term_id else None
 
         existing_discount = DiscountedPerson.objects.filter(student=student).order_by('-updated_at').first()
 
@@ -5132,54 +5136,6 @@ class TuitionSuggestionView(APIView):
             'wallet_balance': student.wallet_balance,
             'previous_discount_percent': existing_discount.discount_percent if existing_discount else 0,
         })
-
-
-class TuitionSettingListView(generics.ListCreateAPIView):
-    """لیست/تعریف شهریه‌ی مصوب هر سطح × گروه سنی — بخش جداگانه‌ی «تعریف شهریه»"""
-    permission_classes = [IsAuthenticated]
-    serializer_class = TuitionSettingSerializer
-
-    def get_queryset(self):
-        if not can_edit_menu(self.request.user, 'class-management'):
-            return TuitionSetting.objects.none()
-        return TuitionSetting.objects.all()
-
-    def create(self, request, *args, **kwargs):
-        if not can_edit_menu(request.user, 'class-management'):
-            return Response({'error': 'دسترسی ندارید'}, status=status.HTTP_403_FORBIDDEN)
-        level = request.data.get('level')
-        # گروه سنی معمولاً از روی خودِ سطح محاسبه می‌شود؛ ولی برای سطوح سفارشی/غیراستاندارد
-        # (خواسته‌ی ۹) که این تشخیص خودکار جواب نمی‌ده، گروه سنیِ دستیِ ارسالی از کلاینت رو قبول می‌کنیم
-        age_group = infer_age_group_from_level(level) or request.data.get('age_group', '')
-        if not age_group:
-            return Response({'error': f'گروه سنی سطح «{level}» قابل تشخیص نیست — برای سطح سفارشی، گروه سنی را دستی انتخاب کنید'}, status=status.HTTP_400_BAD_REQUEST)
-        payload = {**request.data, 'age_group': age_group}
-        existing = TuitionSetting.objects.filter(level=level, age_group=age_group).first()
-        if existing:
-            serializer = self.get_serializer(existing, data=payload, partial=True)
-            serializer.is_valid(raise_exception=True)
-            serializer.save()
-            return Response(serializer.data, status=status.HTTP_200_OK)
-        serializer = self.get_serializer(data=payload)
-        serializer.is_valid(raise_exception=True)
-        serializer.save()
-        return Response(serializer.data, status=status.HTTP_201_CREATED)
-
-
-class TuitionSettingDetailView(generics.RetrieveUpdateDestroyAPIView):
-    permission_classes = [IsAuthenticated]
-    serializer_class = TuitionSettingSerializer
-    queryset = TuitionSetting.objects.all()
-
-    def update(self, request, *args, **kwargs):
-        if not can_edit_menu(request.user, 'class-management'):
-            return Response({'error': 'دسترسی ندارید'}, status=status.HTTP_403_FORBIDDEN)
-        return super().update(request, *args, **kwargs)
-
-    def destroy(self, request, *args, **kwargs):
-        if not can_edit_menu(request.user, 'class-management'):
-            return Response({'error': 'دسترسی ندارید'}, status=status.HTTP_403_FORBIDDEN)
-        return super().destroy(request, *args, **kwargs)
 
 
 class DiscountedPersonListView(generics.ListAPIView):

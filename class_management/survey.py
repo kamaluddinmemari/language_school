@@ -30,6 +30,7 @@ from .models import (
     Term,
     infer_age_group_from_level,
 )
+from core.excel_font import apply_excel_font
 
 
 DEFAULT_QUESTIONS = [
@@ -1655,6 +1656,7 @@ class SurveyReportExcelView(APIView):
                 cell.font = Font(bold=True)
                 cell.fill = PatternFill('solid', fgColor='DCE6F1')
 
+        apply_excel_font(workbook)
         buffer = BytesIO()
         workbook.save(buffer)
         response = HttpResponse(buffer.getvalue(), content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
@@ -1680,7 +1682,7 @@ class SurveyTeacherExcelView(APIView):
         if not by_teacher:
             return Response({'error': 'برای این انتخاب، نظرسنجی تکمیل‌شده‌ای وجود ندارد'}, status=404)
         try:
-            from .survey_teacher_export import build_teacher_workbook, zip_files
+            from .survey_teacher_export import build_combined_workbook, build_teacher_workbook, zip_files
         except ImportError:
             return Response({'error': 'کتابخانهٔ openpyxl روی سرور نصب نیست؛ برای ساخت خروجی XLSX آن را نصب کنید.'}, status=503)
 
@@ -1691,6 +1693,19 @@ class SurveyTeacherExcelView(APIView):
             for user in User.objects.filter(role__in=User.TEACHER_LIKE_ROLES)
         }
         term_code = f'{survey.term.year}-{survey.term.term_number}'
+        if request.query_params.get('combined') in ('1', 'true', 'yes'):
+            # یک فایل اکسل تجمیعی برای همهٔ استادان (هر استاد یک ردیف)
+            teacher_rows = [
+                (teacher, teacher_ids.get(' '.join(teacher.split()).casefold()), items)
+                for teacher, items in sorted(by_teacher.items())
+            ]
+            content = build_combined_workbook(
+                teacher_rows, term_code, questions,
+                lambda item: _age_group(item.class_slot.assigned_level or item.student.language_level or ''),
+            )
+            response = HttpResponse(content, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+            response['Content-Disposition'] = f'attachment; filename="survey-all-teachers-{term_code}.xlsx"'
+            return response
         files = [(
             f'نظرسنجی {teacher} - ترم {term_code}',
             build_teacher_workbook(

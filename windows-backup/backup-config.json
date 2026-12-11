@@ -4,7 +4,7 @@
   "schedule_mode": "full",
   "schedule_enabled": true,
   "frequency": "daily",
-  "time": "17:34",
+  "time": "17:44",
   "multiple_times_enabled": true,
   "extra_times": [
     "12:34"

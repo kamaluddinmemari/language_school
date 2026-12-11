@@ -21,6 +21,7 @@ from rest_framework.views import APIView
 from accounts.menu_permissions import can_edit_menu
 from .models import ClassSlotEnrollment, DropoutExtractFollowUp, DropoutExtractList, DropoutExtractReference, Term
 from .views import ClassSlotExcelImportView
+from .teacher_status import teacher_display as _teacher_display
 
 _COLUMN_RE = re.compile(r'^[A-Z]{1,2}$')
 _DEFAULT_COLUMNS = {
@@ -813,8 +814,10 @@ def _saved_list_refresh_candidates(saved, a_source_override=None, a_rows_overrid
     manual_additions = []
     manual_levels = []
     manual_classes = []
+    excel_audit = None
     if mode == 'carryover' and b_source == 'excel':
-        matched_waiting, manual_additions, manual_levels, manual_classes = _carryover_excel_matches(saved, b_rows)
+        excel_audit = {}
+        matched_waiting, manual_additions, manual_levels, manual_classes = _carryover_excel_matches(saved, b_rows, excel_audit)
         # در لیست انتقالی، فایل اکسل مقصد نشانهٔ ثبت‌نامِ افراد همین لیست است، نه فهرستِ افراد تازه برای افزودن.
         additions = []
     # ردیف‌های قبلی حذف نمی‌شوند؛ وضعیت ثبت‌نام آن‌ها از ثبت‌نام واقعی ترم مقصد
@@ -834,11 +837,11 @@ def _saved_list_refresh_candidates(saved, a_source_override=None, a_rows_overrid
         'manual_levels': manual_levels, 'manual_classes': manual_classes,
         'registration_statuses': registration_statuses, 'registered_count': registered_count,
         'comparison_rows': comparison_rows,
-        'skipped_no_national_code': skipped,
+        'skipped_no_national_code': skipped, 'excel_audit': excel_audit,
     }, ''
 
 
-def _carryover_excel_matches(saved, excel_rows):
+def _carryover_excel_matches(saved, excel_rows, audit=None):
     """انتقالی‌های منتظر را برای ثبت مستقیم و افراد تازه را جداگانه برای ثبت دستی پیدا می‌کند."""
     from django.contrib.auth import get_user_model
     from django.db.models import Q
@@ -854,6 +857,21 @@ def _carryover_excel_matches(saved, excel_rows):
     def name_key(first, last):
         value = f'{first or ""} {last or ""}'.replace('ي', 'ی').replace('ك', 'ک').replace('\u200c', ' ').casefold()
         return re.sub(r'\s+', ' ', value).strip()
+
+    # حسابرسی: هر ردیف اکسل باید دقیقاً در یکی از دسته‌ها دیده شود تا هیچ فردی بی‌صدا گم نشود.
+    audit = audit if audit is not None else {}
+    audit.update({
+        'excel_total': len(excel_rows), 'duplicate_rows': 0, 'no_identity': 0,
+        'already_registered': 0, 'other_status': 0, 'waiting_total': 0, 'waiting_registrable': 0,
+        'waiting_no_student': 0, 'waiting_no_gray': 0, 'new_total': 0, 'new_already_enrolled': 0, 'new_listed': 0,
+        'lost': [],
+    })
+
+    def lose(item, reason):
+        audit['lost'].append({
+            'name': f"{item.get('first_name') or ''} {item.get('last_name') or ''}".strip(),
+            'national_code': _valid_code(item.get('national_code')), 'phone': phone_key(item.get('phone')), 'reason': reason,
+        })
 
     saved_rows = [row for row in (saved.rows or []) if isinstance(row, dict)]
     by_code, by_phone = {}, {}
@@ -883,6 +901,7 @@ def _carryover_excel_matches(saved, excel_rows):
                 row = named_candidates[0]
         if row:
             if str(row.get('key') or '') in seen:
+                audit['duplicate_rows'] += 1
                 continue
             seen.add(str(row.get('key') or ''))
             matches.append(row)
@@ -890,10 +909,13 @@ def _carryover_excel_matches(saved, excel_rows):
         first = str(imported.get('first_name') or '').strip()
         last = str(imported.get('last_name') or '').strip()
         if not (first or last) or not (code or phone):
+            audit['no_identity'] += 1
+            lose(imported, 'نام یا (کدملی/تلفن) معتبر ندارد؛ نه در لیست تطبیق خورد و نه به‌عنوان فرد جدید قابل ثبت است')
             continue
         normalized_name = name_key(first, last)
         identity = ('code', code) if code else ('phone_name', phone, normalized_name)
         if (code and code in manual_codes) or identity in manual_identities:
+            audit['duplicate_rows'] += 1
             continue
         if code:
             manual_codes.add(code)
@@ -909,7 +931,14 @@ def _carryover_excel_matches(saved, excel_rows):
         })
 
     statuses = list_registration_status(saved)
+    audit['waiting_total'] = len(matches)
+    audit['already_registered'] = sum(1 for row in matches if statuses.get(row.get('key')) == 'ثبت‌نام قطعی شد')
+    audit['other_status'] = sum(1 for row in matches if statuses.get(row.get('key')) not in ('منتظر ثبت‌نام', 'ثبت‌نام قطعی شد'))
+    for row in matches:
+        if statuses.get(row.get('key')) not in ('منتظر ثبت‌نام', 'ثبت‌نام قطعی شد'):
+            lose(row, f"در لیست هست ولی وضعیتش «{statuses.get(row.get('key')) or 'نامشخص'}» است، نه منتظر ثبت‌نام")
     matches = [row for row in matches if statuses.get(row.get('key')) == 'منتظر ثبت‌نام']
+    audit['new_total'] = len(manual_candidates)
     lookup_rows = matches + manual_candidates
     if not lookup_rows:
         return [], [], [], []
@@ -953,9 +982,13 @@ def _carryover_excel_matches(saved, excel_rows):
     for row in matches:
         student = student_for_row.get(row.get('key'))
         if not student:
+            audit['waiting_no_student'] += 1
+            lose(row, 'در لیست منتظر هست ولی پروندهٔ دانش‌آموز در سامانه پیدا نشد')
             continue
         gray = next(iter(gray_by_student.get(student.pk, [])), None)
         if not gray:
+            audit['waiting_no_gray'] += 1
+            lose(row, 'در لیست منتظر هست ولی ثبت‌نام خاکستری (کلاس پیشنهادی) در ترم مقصد ندارد')
             continue
         result.append({
             'key': row.get('key'), 'student_id': student.pk, 'class_slot_id': gray.class_slot_id,
@@ -975,10 +1008,13 @@ def _carryover_excel_matches(saved, excel_rows):
     for row in manual_candidates:
         student = student_for_row.get(row['key'])
         if student and student.pk in enrolled_ids:
+            audit['new_already_enrolled'] += 1
             continue
         if student:
             row['student_id'] = student.pk
         manual_result.append(row)
+    audit['waiting_registrable'] = len(result)
+    audit['new_listed'] = len(manual_result)
 
     manual_levels, manual_classes = [], []
     if manual_result:
@@ -1098,6 +1134,21 @@ class DropoutExtractListRefreshPreviewView(APIView):
         )
         if error:
             return Response({'error': error}, status=status.HTTP_400_BAD_REQUEST)
+        # مغایرت‌یابی باید در همان پیش‌نمایش دیده شود، نه در صفحه/درخواست جداگانه.
+        # endpoint مستقل همچنان برای بازخوانی دستی حفظ شده است.
+        reconciliation = None
+        if request.data.get('b_source') == 'excel' and isinstance(request.data.get('b_rows'), list):
+            from rest_framework.test import APIRequestFactory
+            from rest_framework.request import Request as DRFRequest
+            factory = APIRequestFactory()
+            internal_request = factory.post(
+                '/internal/dropout-reconcile/',
+                {'list_id': saved.id, 'b_rows': request.data.get('b_rows')},
+                format='json',
+            )
+            internal_request.user = request.user
+            reconciliation_response = DropoutExtractReconcileView().post(DRFRequest(internal_request))
+            reconciliation = getattr(reconciliation_response, 'data', None)
         return Response({
             'list_id': saved.id, 'list_name': saved.name,
             'source_term': preview['source_term'], 'target_term': preview['target_term'],
@@ -1108,11 +1159,14 @@ class DropoutExtractListRefreshPreviewView(APIView):
             'a_source': request.data.get('a_source') or 'db',
             'b_source': request.data.get('b_source') or 'db',
             'skipped_no_national_code': preview['skipped_no_national_code'],
+            'excel_audit': preview.get('excel_audit'),
             'additions': preview['additions'],
             'matched_waiting': preview['matched_waiting'],
             'manual_additions': preview['manual_additions'],
             'manual_levels': preview['manual_levels'], 'manual_classes': preview['manual_classes'],
             'comparison_rows': preview['comparison_rows'],
+            'reconciliation': reconciliation,
+            'reconciliation_register_url': '/api/class-management/dropout-extract/register/',
         })
 
 
@@ -1235,6 +1289,8 @@ class DropoutExtractListRefreshConfirmView(APIView):
                     failed_manual.append({'key': key, 'error': 'این فرد دیگر در فهرست تازه‌های Excel نیست؛ پیش‌نمایش را دوباره بسازید.'})
                     continue
                 level = str(item.get('level') or '').strip()
+                chosen_gender = str(item.get('gender') or '').strip()
+                chosen_gender = chosen_gender if chosen_gender in ('female', 'male') else ''
                 slot_value = item.get('class_slot_id')
                 if not level or slot_value in (None, ''):
                     continue
@@ -1253,7 +1309,7 @@ class DropoutExtractListRefreshConfirmView(APIView):
                 adapter = SimpleNamespace(
                     first_name=candidate.get('first_name') or '', last_name=candidate.get('last_name') or '',
                     national_code=_valid_code(candidate.get('national_code')), phone=_digits(candidate.get('phone')),
-                    class_level=level, gender='',
+                    class_level=level, gender=chosen_gender,
                 )
                 student = User.objects.filter(pk=candidate.get('student_id'), role='student').first() if candidate.get('student_id') else None
                 if not student:
@@ -1261,6 +1317,9 @@ class DropoutExtractListRefreshConfirmView(APIView):
                 if not student:
                     failed_manual.append({'key': key, 'error': 'ساخت یا یافتن پروندهٔ دانش‌آموز ممکن نشد.'})
                     continue
+                if chosen_gender and not student.gender:
+                    student.gender = chosen_gender  # جنسیتِ مشخص‌شده در پیش‌نمایش در پرونده ثبت می‌شود
+                    student.save(update_fields=['gender'])
                 warning = disciplinary_guard(request, [student], skip_unregistered=True)
                 if warning:
                     warning_data = getattr(warning, 'data', {}) or {}
@@ -1300,6 +1359,7 @@ class DropoutExtractListRefreshConfirmView(APIView):
                 manual_registered.append({
                     'key': key, 'name': f"{candidate.get('first_name') or ''} {candidate.get('last_name') or ''}".strip(),
                     'class_number': slot.number, 'level': slot.assigned_level,
+                    'national_code': _valid_code(student.national_code) or adapter.national_code or '', 'student_id': student.pk,
                 })
 
             assignments = {}
@@ -1335,6 +1395,15 @@ class DropoutExtractListRefreshConfirmView(APIView):
             meta = dict(saved.meta or {})
             meta['last_refreshed_at'] = timezone.now().isoformat()
             meta['last_refresh_added_count'] = len(added_rows)
+            # افراد جدیدِ ثبت‌شده از اکسل وارد ردیف‌های لیست نمی‌شوند؛ برای آمار دقیق، ثبتشان در متادیتا نگه‌داری می‌شود.
+            if manual_registered:
+                log = [item for item in (meta.get('manual_registered_log') or []) if isinstance(item, dict)]
+                known = {str(item.get('student_id')) for item in log}
+                now_iso = timezone.now().isoformat()
+                for item in manual_registered:
+                    if str(item.get('student_id')) not in known:
+                        log.append({**{k: item.get(k) for k in ('student_id', 'national_code', 'name', 'level', 'class_number')}, 'at': now_iso})
+                meta['manual_registered_log'] = log
             saved.meta = meta
             saved.save(update_fields=['rows', 'meta'])
 
@@ -1376,6 +1445,225 @@ def _list_row_context(saved, key, create=False):
     return row, student, adapter
 
 
+def _reconcile_classes(term):
+    """کلاس‌های قابل انتخاب برای «ثبت در کلاس» افراد مغایر (در صورت خطا خالی)."""
+    try:
+        from leads.views import _register_class_options
+        return _register_class_options(term.id, None, '', [], '')[1]
+    except Exception:
+        return []
+
+
+class DropoutExtractReconcileView(APIView):
+    """مغایرت‌یاب: هر فرد یکتای فایل Excel را با ثبت‌نام واقعی و با آمار ریزشی تطبیق می‌دهد و دقیقاً می‌گوید
+    چه کسانی ثبت‌نام قطعی نشده‌اند یا در آمار شمرده نشده‌اند و چرا. چیزی تغییر نمی‌کند."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        if not can_edit_menu(request.user, 'class-management'):
+            return Response({'error': 'دسترسی ندارید'}, status=status.HTTP_403_FORBIDDEN)
+        try:
+            saved = DropoutExtractList.objects.select_related('term').get(pk=int(request.data.get('list_id')))
+        except (DropoutExtractList.DoesNotExist, TypeError, ValueError):
+            return Response({'error': 'لیست ذخیره‌شده پیدا نشد'}, status=status.HTTP_400_BAD_REQUEST)
+        excel_rows = request.data.get('b_rows')
+        if not isinstance(excel_rows, list) or not excel_rows or not all(isinstance(row, dict) for row in excel_rows):
+            return Response({'error': 'ابتدا فایل Excel را وارد و پیش‌نمایش را بگیرید.'}, status=status.HTTP_400_BAD_REQUEST)
+        from django.contrib.auth import get_user_model
+        from .dropout_reference import get_dropout_reference, reference_rows
+
+        def phone_key(value):
+            phone = _digits(value)
+            if len(phone) == 10 and phone.startswith('9'):
+                phone = '0' + phone
+            return phone if len(phone) == 11 else ''
+
+        def name_key(first, last):
+            value = f'{first or ""} {last or ""}'.replace('ي', 'ی').replace('ك', 'ک').replace('\u200c', ' ').casefold()
+            return re.sub(r'\s+', ' ', value).strip()
+
+        term = saved.term
+        # آنچه در آمار شمرده می‌شود: ثبت‌نام‌شدگان آرشیو مرجع + افراد جدیدِ ثبت‌شده از اکسل
+        reference = get_dropout_reference(term, auto_select=True)
+        archive_codes, archive_registered = set(), set()
+        if reference:
+            for item in reference_rows(reference.saved_list, term=term):
+                code = _valid_code(item.get('national_code'))
+                if code:
+                    archive_codes.add(code)
+                    if item.get('reg_status') == 'ثبت‌نام قطعی شد':
+                        archive_registered.add(code)
+        new_ids = set()
+        for lst in DropoutExtractList.objects.filter(term=term).only('meta'):
+            meta = lst.meta if isinstance(lst.meta, dict) else {}
+            for item in (meta.get('manual_registered_log') or []):
+                if isinstance(item, dict) and item.get('student_id'):
+                    new_ids.add(item['student_id'])
+        list_codes = {c for row in (saved.rows or []) if isinstance(row, dict) for c in [_valid_code(row.get('national_code') or row.get('key'))] if c}
+
+        # افراد یکتای فایل
+        people, order = {}, []
+        for imported in excel_rows:
+            code = _valid_code(imported.get('national_code'))
+            phone = phone_key(imported.get('phone'))
+            name = name_key(imported.get('first_name'), imported.get('last_name'))
+            ident = ('c', code) if code else (('p', phone, name) if phone and name else ('r', imported.get('_row_number') or len(order)))
+            if ident in people:
+                people[ident]['repeats'] += 1
+                continue
+            people[ident] = {'row': imported, 'code': code, 'phone': phone, 'name_key': name, 'repeats': 0}
+            order.append(ident)
+
+        User = get_user_model()
+        codes = {p['code'] for p in people.values() if p['code']}
+        phones = {p['phone'] for p in people.values() if p['phone']}
+        query = Q(pk__in=[])
+        if codes:
+            query |= Q(national_code__in=codes)
+        if phones:
+            query |= Q(phone__in=phones)
+        students = list(User.objects.filter(role='student').filter(query))
+        by_code = {_valid_code(st.national_code): st for st in students if _valid_code(st.national_code)}
+        by_phone = {}
+        for st in students:
+            if phone_key(st.phone):
+                by_phone.setdefault(phone_key(st.phone), []).append(st)
+        enroll_by_student = {}
+        for enrollment in ClassSlotEnrollment.objects.filter(class_slot__term=term, student__in=students).select_related('class_slot'):
+            enroll_by_student.setdefault(enrollment.student_id, []).append(enrollment)
+
+        result, counts = [], {}
+
+        def put(kind, label, person, student=None, enrollment=None):
+            counts[kind] = counts.get(kind, 0) + 1
+            row = person['row']
+            result.append({
+                'kind': kind, 'label': label,
+                'name': f"{row.get('first_name') or ''} {row.get('last_name') or ''}".strip(),
+                'national_code': person['code'], 'phone': person['phone'],
+                'level': getattr(getattr(enrollment, 'class_slot', None), 'assigned_level', '') or '',
+                'class_number': getattr(getattr(enrollment, 'class_slot', None), 'number', None),
+                'in_list': bool(person['code'] and person['code'] in list_codes),
+                'row_number': row.get('_row_number'), 'repeats': person['repeats'],
+                'student_id': getattr(student, 'id', None), 'enrollment_id': getattr(enrollment, 'id', None),
+                'slot_id': getattr(enrollment, 'class_slot_id', None),
+                'tuition_amount': int(getattr(enrollment, 'tuition_amount', 0) or 0),
+                'student_name': f'{student.first_name} {student.last_name}'.strip() if student else '',
+            })
+
+        for ident in order:
+            person = people[ident]
+            student = by_code.get(person['code']) if person['code'] else None
+            if not student and person['phone'] and person['name_key']:
+                named = [st for st in by_phone.get(person['phone'], []) if name_key(st.first_name, st.last_name) == person['name_key']]
+                if len(named) == 1:
+                    student = named[0]
+            if not student:
+                put('no_student', 'پروندهٔ دانش‌آموز در سامانه ندارد (ثبت‌نام نشده است)', person)
+                continue
+            enrollments = enroll_by_student.get(student.pk, [])
+            confirmed = next((e for e in enrollments if e.payment_verified and (not e.is_carryover or e.carryover_confirmed)), None)
+            if not confirmed:
+                pending = next((e for e in enrollments if not e.is_carryover and not e.payment_verified), None)
+                grey = next((e for e in enrollments if e.is_carryover and not e.carryover_confirmed), None)
+                if pending:
+                    put('pending_payment', 'ثبت‌نام شده ولی پرداخت هنوز تأیید نشده', person, student, pending)
+                elif grey:
+                    put('still_waiting', 'هنوز منتظر ثبت‌نام (کلاس خاکستری) است؛ قطعی نشده', person, student, grey)
+                else:
+                    put('no_enrollment', 'پرونده دارد ولی در ترم مقصد در هیچ کلاسی ثبت‌نام نیست', person, student)
+                continue
+            code = _valid_code(student.national_code)
+            if code and code in archive_registered:
+                put('ok', 'ثبت‌نام قطعی و جزو ردیف‌های آرشیو مرجع (در «ثبت‌نام‌شده در ترم» شمرده می‌شود)', person, student, confirmed)
+            elif not code:
+                put('registered_no_valid_code', 'ثبت‌نام قطعی است ولی کدملی معتبر ندارد؛ فقط در «جمع کل» می‌آید، نه در شمارش آرشیو', person, student, confirmed)
+            elif code in archive_codes:
+                put('registered_archive_stale', 'در آرشیو مرجع هست ولی وضعیتش «ثبت‌نام قطعی» حساب نشده', person, student, confirmed)
+            else:
+                put('registered_not_in_stats', 'ثبت‌نام قطعی است ولی جزو ردیف‌های آرشیو مرجع نیست (فرد جدید/برگشته)؛ فقط در «جمع کل» می‌آید', person, student, confirmed)
+
+        problems = [row for row in result if row['kind'] != 'ok']
+        return Response({
+            'term': {'id': term.id, 'title': term.title},
+            'excel_rows': len(excel_rows), 'unique_people': len(order), 'repeated_rows': len(excel_rows) - len(order),
+            'counts': counts, 'ok_count': counts.get('ok', 0), 'problem_count': len(problems),
+            'problems': problems,
+            'classes': _reconcile_classes(term),
+            'has_reference': bool(reference),
+        })
+
+
+class DropoutExtractReconcileFixView(APIView):
+    """اصلاح مستقیم یک فردِ مغایر از لیست مغایرت‌یابی.
+    POST {list_id, action, student_id, [national_code], [enrollment_id]}
+      set_national_code : ثبت/اصلاح کدملی ده‌رقمیِ پرونده (کد تکراری رد می‌شود)
+      add_to_archive    : افزودن فرد (ثبت‌نام قطعی) به ردیف‌های آرشیو مرجع تا در «ثبت‌نام‌شده در ترم» شمرده شود
+      confirm_payment   : تأیید پرداخت یک ثبت‌نامِ در انتظار و قطعی‌کردن آن
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        if not can_edit_menu(request.user, 'class-management'):
+            return Response({'error': 'دسترسی ویرایش ندارید'}, status=status.HTTP_403_FORBIDDEN)
+        from django.contrib.auth import get_user_model
+        from .dropout_reference import get_dropout_reference
+        from .carryover import finalize_registration
+        User = get_user_model()
+        try:
+            saved = DropoutExtractList.objects.select_related('term').get(pk=int(request.data.get('list_id')))
+            student = User.objects.get(pk=int(request.data.get('student_id')), role='student')
+        except (DropoutExtractList.DoesNotExist, User.DoesNotExist, TypeError, ValueError):
+            return Response({'error': 'لیست یا دانش‌آموز پیدا نشد'}, status=status.HTTP_404_NOT_FOUND)
+        action = str(request.data.get('action') or '')
+        with transaction.atomic():
+            if action == 'set_national_code':
+                code = _valid_code(request.data.get('national_code'))
+                if not code:
+                    return Response({'error': 'کدملی باید دقیقاً ۱۰ رقم باشد'}, status=status.HTTP_400_BAD_REQUEST)
+                other = User.objects.filter(national_code=code).exclude(pk=student.pk).first()
+                if other:
+                    return Response({'error': f'این کدملی برای «{other.first_name} {other.last_name}» ثبت است؛ احتمالاً پروندهٔ تکراری است.'}, status=status.HTTP_400_BAD_REQUEST)
+                student.national_code = code
+                student.save(update_fields=['national_code'])
+                return Response({'ok': True, 'message': 'کدملی ثبت شد'})
+            if action == 'add_to_archive':
+                code = _valid_code(student.national_code)
+                if not code:
+                    return Response({'error': 'ابتدا کدملی معتبر برای این فرد ثبت کنید'}, status=status.HTTP_400_BAD_REQUEST)
+                confirmed = ClassSlotEnrollment.objects.filter(student=student, class_slot__term=saved.term, payment_verified=True).exclude(
+                    is_carryover=True, carryover_confirmed=False).select_related('class_slot').first()
+                if not confirmed:
+                    return Response({'error': 'این فرد در این ترم ثبت‌نام قطعی ندارد'}, status=status.HTTP_400_BAD_REQUEST)
+                reference = get_dropout_reference(saved.term, auto_select=True)
+                if not reference:
+                    return Response({'error': 'آرشیو مرجع ریزشی تعیین نشده است'}, status=status.HTTP_400_BAD_REQUEST)
+                target = reference.saved_list
+                rows = [dict(item) for item in (target.rows or []) if isinstance(item, dict)]
+                if any(_valid_code(item.get('national_code') or item.get('key')) == code for item in rows):
+                    return Response({'ok': True, 'message': 'این فرد از قبل در آرشیو مرجع هست'})
+                rows.append({
+                    'key': code, 'national_code': code, 'student_id': student.id,
+                    'first_name': student.first_name, 'last_name': student.last_name, 'phone': student.phone or '',
+                    'level': confirmed.class_slot.assigned_level or '', 'added_by_reconcile': True,
+                })
+                target.rows = rows
+                target.save(update_fields=['rows'])
+                return Response({'ok': True, 'message': 'به آرشیو مرجع اضافه شد'})
+            if action == 'confirm_payment':
+                try:
+                    enrollment = ClassSlotEnrollment.objects.select_related('class_slot').get(pk=int(request.data.get('enrollment_id')), student=student)
+                except (ClassSlotEnrollment.DoesNotExist, TypeError, ValueError):
+                    return Response({'error': 'ثبت‌نام پیدا نشد'}, status=status.HTTP_404_NOT_FOUND)
+                if enrollment.is_carryover and not enrollment.carryover_confirmed:
+                    return Response({'error': 'این ثبت‌نام خاکستری است؛ باید در کلاس ثبت‌نام شود'}, status=status.HTTP_400_BAD_REQUEST)
+                enrollment.payment_verified = True
+                enrollment.save(update_fields=['payment_verified'])
+                finalize_registration(student, enrollment.class_slot)
+                return Response({'ok': True, 'message': 'پرداخت تأیید و ثبت‌نام قطعی شد'})
+        return Response({'error': 'عملیات نامعتبر است'}, status=status.HTTP_400_BAD_REQUEST)
+
+
 class DropoutExtractRegisterOptionsView(APIView):
     """GET ?list_id=&key= : کلاس‌های پیشنهادی برای «ثبت در کلاس» یک نفر از لیست پیگیری (همان منطق پیگیری ثبت‌نام‌نشده‌ها)."""
     permission_classes = [IsAuthenticated]
@@ -1407,7 +1695,7 @@ class DropoutExtractRegisterOptionsView(APIView):
 
 class DropoutExtractRegisterView(APIView):
     """
-    POST {list_id, key, class_slot_id, payment_method, tuition_amount, pos_reference_code}
+    POST {list_id, key, excel_row, class_slot_id, payment_method, tuition_amount, pos_reference_code}
     ثبت قطعیِ فرد در کلاس انتخاب‌شده (همان منطق «ثبت در کلاس» پیگیری ثبت‌نام‌نشده‌ها). بعد از آن اسم او در همه‌ی لیست‌ها
     خاکستری و غیرفعال می‌شود و ردیف «ثبت‌نام‌نشده/ریزشی» هم‌ترمش (اگر باشد) «ثبت‌نام شد» می‌شود.
     """
@@ -1426,6 +1714,24 @@ class DropoutExtractRegisterView(APIView):
             return Response({'error': 'لیست پیدا نشد'}, status=status.HTTP_404_NOT_FOUND)
         with transaction.atomic():
             row, student, adapter = _list_row_context(saved, request.data.get('key'), create=True)
+            # افراد مغایر ممکن است هنوز در ردیف‌های لیست ذخیره‌شده نباشند؛
+            # دکمهٔ «ثبت در کلاس» از پیش‌نمایش، خودِ ردیف Excel را می‌فرستد.
+            if not row and isinstance(request.data.get('excel_row'), dict):
+                imported = request.data.get('excel_row')
+                code = _valid_code(imported.get('national_code'))
+                phone = _digits(imported.get('phone'))
+                key = code or f"P{phone}:{str(imported.get('first_name') or '').strip()}:{str(imported.get('last_name') or '').strip()}"
+                row = {
+                    'key': key, 'row_number': imported.get('row_number') or key,
+                    'student_id': imported.get('student_id'),
+                    'first_name': str(imported.get('first_name') or '').strip(),
+                    'last_name': str(imported.get('last_name') or '').strip(),
+                    'national_code': code, 'phone': phone,
+                    'level': str(imported.get('level') or imported.get('level_fallback') or '').strip(),
+                }
+                saved.rows = [row] + [item for item in (saved.rows or []) if isinstance(item, dict) and str(item.get('key')) != key]
+                saved.save(update_fields=['rows'])
+                row, student, adapter = _list_row_context(saved, key, create=True)
             if not row:
                 return Response({'error': 'این فرد در لیست پیدا نشد'}, status=status.HTTP_404_NOT_FOUND)
             if not student:
@@ -1465,6 +1771,18 @@ class DropoutExtractRegisterView(APIView):
                 UnregisteredStudent.objects.filter(term=saved.term, status=UnregisteredStudent.Status.TRACKING).filter(conditions).update(
                     status=UnregisteredStudent.Status.REGISTERED, registered_at=timezone.now(),
                 )
+            meta = dict(saved.meta or {})
+            log = [item for item in (meta.get('manual_registered_log') or []) if isinstance(item, dict)]
+            if not any(str(item.get('student_id')) == str(student.id) for item in log):
+                log.append({
+                    'student_id': student.id, 'national_code': _valid_code(student.national_code),
+                    'name': f'{student.first_name} {student.last_name}'.strip(),
+                    'level': slot.assigned_level or row.get('level') or '',
+                    'class_number': slot.number, 'at': timezone.now().isoformat(),
+                })
+            meta['manual_registered_log'] = log
+            saved.meta = meta
+            saved.save(update_fields=['meta'])
         return Response({'registered_class_number': slot.number, 'student_id': student.id})
 
 
@@ -1536,6 +1854,17 @@ class DropoutStatsView(APIView):
                 if followup['not_coming']: not_coming_codes.add(followup['national_code'])
                 elif followup['assigned_to_id'] or followup['contacted']: active_followup_codes.add(followup['national_code'])
             active_followup_codes -= not_coming_codes
+            # همهٔ ثبت‌نام‌شدگان قطعی ترم از پایگاه داده (همان مبنای «مقایسهٔ ترم‌ها»)؛ هر کدام که در ردیف‌های آرشیو مرجع
+            # نیست (فرد جدید/برگشته/بدون کدملی معتبر در آرشیو) جداگانه شمرده می‌شود تا جمع با مقایسهٔ ترم‌ها برابر شود.
+            new_registered = set()
+            all_registered = set()
+            for student_id, student_code in ClassSlotEnrollment.objects.filter(
+                class_slot__term=term2, payment_verified=True, student__role='student',
+            ).exclude(is_carryover=True, carryover_confirmed=False).values_list('student_id', 'student__national_code'):
+                all_registered.add(student_id)
+                if _valid_code(student_code) not in registered_codes:
+                    new_registered.add(student_id)
+            raw_archive_count = len([row for row in (reference.saved_list.rows or []) if isinstance(row, dict)])
             return Response({
                 'term': {'id': term2.id, 'title': term2.title},
                 'previous_term': {'id': term1.id, 'title': term1.title},
@@ -1543,7 +1872,11 @@ class DropoutStatsView(APIView):
                 'totals': {'previous_enrollment_count': len(archived_rows), 'current_enrollment_count': len(registered_codes),
                            'not_coming_count': len(not_coming_codes), 'under_followup_count': len(active_followup_codes),
                            'dropout_count': len(people), 'dropout_rate': round(len(people)*100/len(archived_rows), 2) if archived_rows else 0,
-                           'pending_payment_count': len(pending_codes)},
+                           'pending_payment_count': len(pending_codes),
+                           'new_registered_count': len(new_registered),
+                           'archive_raw_rows': raw_archive_count,
+                           'archive_skipped_rows': max(0, raw_archive_count - len(archived_rows)),
+                           'total_registered_count': len(all_registered)},
                 'by_level_and_teacher': level_rows, 'teachers_ranked': teachers,
                 'dropouts': sorted(people.values(), key=lambda row: (row['teacher'], row['level'], row['name'])),
             })
@@ -1641,7 +1974,7 @@ class DropoutStatsView(APIView):
 def _slot_brief(slot):
     return {
         'id': slot.id, 'number': slot.number, 'level': slot.assigned_level or '', 'day': slot.day_type_display or '',
-        'time_slot': slot.time_slot or '', 'teacher': slot.teacher_name or '', 'gender': slot.gender,
+        'time_slot': slot.time_slot or '', 'teacher': _teacher_display(slot), 'gender': slot.gender,
         'seats_left': slot.real_seats_left,
     }
 

@@ -8,6 +8,7 @@ from rest_framework.views import APIView
 from accounts.menu_permissions import can_edit_menu
 from . import forecast as fc
 from .models import Book, BookDeposit, LibrarySetting
+from class_management.teacher_status import teacher_display as _teacher_display
 
 GENDER_LABELS = {'male': 'پسر', 'female': 'دختر'}
 
@@ -90,7 +91,7 @@ def _rows_for_term(term):
             'day_display': slot.get_day_type_display(),
             'class_number': slot.number,
             'time_slot': slot.time_slot,
-            'teacher_name': slot.teacher_name,
+            'teacher_name': _teacher_display(slot),
             'books': level_books[level],
             'paid': bool(dep and dep.paid),
             'amount': dep.amount if dep else 0,

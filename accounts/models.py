@@ -530,6 +530,8 @@ class FormArchive(models.Model):
         REFUND = 'refund', 'استرداد'
         CERTIFICATE = 'certificate', 'گواهی اشتغال به تحصیل'
         EMPLOYEE_CERTIFICATE = 'employee_certificate', 'گواهی اشتغال به کار کارکنان'
+        LATE = 'late', 'فرم تأخیر'
+        EARLY_LEAVE = 'early_leave', 'فرم تعجیل'
 
     document_type = models.CharField(max_length=20, choices=DocumentType.choices)
     number = models.CharField(max_length=32)

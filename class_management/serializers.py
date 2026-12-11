@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import ClassSlot, ClassSlotEnrollment, TuitionSetting, DiscountedPerson, LevelRenewalApproval, Term, TermHoliday, OnlineCourse, OnlineCourseEnrollment, PaymentSettings, ClassAttendance, OnlineCourseActionRequest, WeakStudent
+from .models import ClassSlot, ClassSlotEnrollment, DiscountedPerson, LevelRenewalApproval, Term, TermHoliday, OnlineCourse, OnlineCourseEnrollment, PaymentSettings, ClassAttendance, OnlineCourseActionRequest, WeakStudent
 from level_tests.models import LevelTest
 
 
@@ -28,7 +28,7 @@ class TermSerializer(serializers.ModelSerializer):
         model = Term
         fields = [
             'id', 'year', 'term_number', 'start_date', 'end_date',
-            'pre_registration_start', 'pre_registration_start_jalali', 'pre_registration_end', 'pre_registration_end_jalali',
+            'pre_registration_start', 'pre_registration_tuition', 'regular_tuition', 'pre_registration_start_jalali', 'pre_registration_end', 'pre_registration_end_jalali',
             'start_date_jalali', 'end_date_jalali', 'title', 'class_count', 'is_current', 'is_pre_registration_default', 'holidays', 'created_at',
         ]
         read_only_fields = ['id', 'created_at']
@@ -67,12 +67,13 @@ class ClassSlotSerializer(serializers.ModelSerializer):
     schedule_days_display = serializers.ReadOnlyField()
     delivery_pattern_display = serializers.ReadOnlyField()
     has_completed_level_test_placement = serializers.SerializerMethodField()
+    teacher_display = serializers.SerializerMethodField()
 
     class Meta:
         model = ClassSlot
         fields = [
             'id', 'number', 'term', 'term_title', 'title', 'day_type', 'day_type_display', 'gender', 'gender_display',
-            'capacity', 'teacher_name', 'teacher_confirmed', 'previous_teacher_name', 'time_slot', 'schedule_kind', 'schedule_days', 'schedule_days_display', 'delivery_pattern', 'delivery_pattern_display', 'rotation_group', 'notes', 'is_three_day', 'is_online', 'meeting_link',
+            'capacity', 'teacher_name', 'teacher_display', 'teacher_confirmed', 'previous_teacher_name', 'time_slot', 'schedule_kind', 'schedule_days', 'schedule_days_display', 'delivery_pattern', 'delivery_pattern_display', 'rotation_group', 'notes', 'is_three_day', 'is_online', 'meeting_link',
             'assigned_level', 'current_count', 'capacity_status', 'seats_left', 'surplus',
             'real_enrolled_count', 'real_capacity_status', 'real_seats_left', 'real_surplus',
             'updated_at', 'updated_at_jalali', 'carried_from_slot', 'has_completed_level_test_placement',
@@ -81,6 +82,10 @@ class ClassSlotSerializer(serializers.ModelSerializer):
 
     def get_term_title(self, obj):
         return obj.term.title if obj.term_id else ''
+
+    def get_teacher_display(self, obj):
+        from .teacher_status import teacher_display
+        return teacher_display(obj)
 
     def get_has_completed_level_test_placement(self, obj):
         return LevelTest.objects.filter(
@@ -234,17 +239,6 @@ class ClassSlotEnrollmentSerializer(serializers.ModelSerializer):
             'student_row_color', 'is_weak', 'created_at', 'created_at_jalali',
         ]
         read_only_fields = ['id', 'created_at', 'is_carryover', 'carryover_confirmed', 'carried_from_term', 'needs_follow_up']
-
-
-class TuitionSettingSerializer(serializers.ModelSerializer):
-    level_display = serializers.ReadOnlyField()
-    age_group_display = serializers.ReadOnlyField()
-    updated_at_jalali = serializers.ReadOnlyField()
-
-    class Meta:
-        model = TuitionSetting
-        fields = ['id', 'level', 'level_display', 'age_group', 'age_group_display', 'amount', 'updated_at', 'updated_at_jalali']
-        read_only_fields = ['updated_at']
 
 
 class DiscountedPersonSerializer(serializers.ModelSerializer):

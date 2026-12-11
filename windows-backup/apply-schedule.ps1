@@ -41,7 +41,28 @@ if ($config.frequency -eq 'daily' -and $config.multiple_times_enabled) {
     }
 }
 # اجرای هر ساعت برای جبران نوبت ازدست‌رفته؛ خود اسکریپت تشخیص می‌دهد بکاپ لازم است یا نه.
-$catchUp = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(5)) -RepetitionInterval (New-TimeSpan -Hours 1)
+$catchUp = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(5)) -RepetitionInterval (New-TimeSpan -Minutes 30) -RepetitionDuration (New-TimeSpan -Days 3650)
+# جبران نوبت ازدست‌رفته بلافاصله بعد از روشن‌شدن سیستم/ورود کاربر (۲ دقیقه صبر تا درایوها آماده شوند).
+$bootTriggers = @()
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if ($principal.LogonType -eq 'ServiceAccount' -or $isAdmin) {
+    $startup = New-ScheduledTaskTrigger -AtStartup
+    $startup.Delay = 'PT2M'
+    $bootTriggers += $startup
+}
+if ($principal.LogonType -ne 'ServiceAccount') {
+    $logon = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
+    $logon.Delay = 'PT2M'
+    $bootTriggers += $logon
+}
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -WakeToRun -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 4)
-Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger (@($trigger) + $extraTriggers + @($catchUp)) -Principal $principal -Settings $settings -Description 'Language School SQLite/media and optional source backup' -Force | Out-Null
+$description = 'Language School SQLite/media and optional source backup'
+try {
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger (@($trigger) + $extraTriggers + @($catchUp) + $bootTriggers) -Principal $principal -Settings $settings -Description $description -Force | Out-Null
+} catch {
+    if (-not $bootTriggers.Count) { throw }
+    # دسترسی ثبت تریگر راه‌اندازی/ورود نبود؛ بدون آن‌ها ثبت می‌شود (جبران توسط زمان‌بند داخلی سرور و تکرار ۳۰ دقیقه‌ای انجام می‌شود).
+    Write-Warning "ثبت تریگر راه‌اندازی/ورود ممکن نشد: $($_.Exception.Message)"
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger (@($trigger) + $extraTriggers + @($catchUp)) -Principal $principal -Settings $settings -Description $description -Force | Out-Null
+}
 Write-Host "وظیفهٔ بکاپ خودکار ثبت شد: $TaskName"

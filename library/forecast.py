@@ -195,6 +195,31 @@ def build_context(term_id=None, mode=None, term=None, all_day_types=False):
     return {'term': term, 'terms': terms, 'index': index, 'gender_index': gender_index, 'mode': mode}
 
 
+def preregistration_sales(ctx):
+    """فروش هر کتاب از روز شروع پیش‌ثبت‌نامِ «ترم بعدِ ترم ملاک» تا امروز: {book_id: تعداد}.
+
+    کسی که کتاب را از آن روز به بعد می‌خرد، برای ترم بعد می‌خرد؛ پس باید از «تعداد مورد نیاز» همان کتاب کم شود.
+    تعداد مورد نیاز فقط از ثبت‌نام‌های ترم ملاک (جاری) شمرده می‌شود و پیش‌ثبت‌نام ترم بعد به آن اضافه نمی‌شود.
+    اگر ترم بعد یا تاریخ پیش‌ثبت‌نامش تعریف نشده باشد، چیزی کم نمی‌شود."""
+    cached = ctx.get('_prereg_sales')
+    if cached is not None:
+        return cached
+    from django.db.models import Sum
+    from .models import BookSale
+    result = {}
+    term = ctx.get('term')
+    if term and term.start_date:
+        later = [t for t in (ctx.get('terms') or []) if t.start_date and (t.start_date, t.id) > (term.start_date, term.id)]
+        nxt = later[0] if later else None
+        start = getattr(nxt, 'pre_registration_start', None) if nxt else None
+        if start:
+            rows = (BookSale.objects.filter(sold_at__date__gte=start)
+                    .values('book_id').annotate(total=Sum('quantity')))
+            result = {row['book_id']: int(row['total'] or 0) for row in rows}
+    ctx['_prereg_sales'] = result
+    return result
+
+
 def forecast_for_book(book, ctx):
     """(تعداد خودکار یا None، فهرست سطح‌های مؤثر)"""
     levels = levels_for_book(book)

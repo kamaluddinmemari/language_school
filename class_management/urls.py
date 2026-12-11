@@ -1,6 +1,7 @@
 from django.urls import path
-from .dropout_extract import DropoutExtractParseView, DropoutExtractComputeView, DropoutExtractCommitView, DropoutExtractFollowUpView, DropoutExtractListView, DropoutExtractListRefreshPreviewView, DropoutExtractListRefreshConfirmView, DropoutExtractRegisterOptionsView, DropoutExtractRegisterView, DropoutExtractBulkRegisterPreviewView, DropoutExtractBulkRegisterView, DropoutStatsView, DropoutExtractReferenceView
+from .dropout_extract import DropoutExtractParseView, DropoutExtractComputeView, DropoutExtractCommitView, DropoutExtractFollowUpView, DropoutExtractListView, DropoutExtractListRefreshPreviewView, DropoutExtractReconcileView, DropoutExtractReconcileFixView, DropoutExtractListRefreshConfirmView, DropoutExtractRegisterOptionsView, DropoutExtractRegisterView, DropoutExtractBulkRegisterPreviewView, DropoutExtractBulkRegisterView, DropoutStatsView, DropoutExtractReferenceView
 from .carryover_confirm import DropoutExtractCarryoverConfirmView
+from .preregistration_compare import TermPreRegistrationComparisonView
 from .teacher_status import ConfirmSlotTeacherView
 from .weak_students import (
     WeakStudentListView, WeakStudentSearchView, WeakStudentDetailView, WeakStudentRemoveView,
@@ -15,7 +16,7 @@ from .views import (
     ClassSlotListView, ClassSlotDetailView, SwapClassLocationView, TransferClassLocationView, AllocateClassesView,
     ConfirmOverflowView, EnrollmentPulseView, StudentClassSearchView, TransferSurplusView, SpinOffSurplusView, ClassStatsView,
     BulkCreatePhysicalClassesView, ClassSlotEnrollView, ClassSlotExcelImportView, ClassSlotUnenrollView, ClassSlotRosterView, TermRegisteredPeopleView, TermRegisteredPersonNotComingView, TermWaitingListView, TermIntakeAnalyticsView, TermAgeGroupStatsView, TeacherDropoutRankingView,
-    TuitionSuggestionView, TuitionSettingListView, TuitionSettingDetailView, DiscountedPersonListView, DiscountedPersonDetailView,
+    TuitionSuggestionView, DiscountedPersonListView, DiscountedPersonDetailView,
     TermOverviewView, AttendanceStatusView, RefundEnrollmentView, TransferEnrollmentOptionsView, TransferEnrollmentView, CreditToWalletView,
     TermSettingView, ConfirmCarryoverEnrollmentView, MarkCarryoverEnrollmentView, GraduatedStudentsView, GraduatedStudentLookupView, GraduateSafirArchiveView,
     StudentFinancialHistoryView, EnrollmentReportView, EnrollmentTermChartView, TermEnrollmentComparisonView, TermEnrollmentTimelineView, TermRegistrationTimingView, SplitClassView, DirectEnrollSuggestionsView,
@@ -84,8 +85,6 @@ urlpatterns = [
     path('class-management/access-forms/<str:kind>/', AccessFormConfigView.as_view(), name='access_form_config'),
     path('class-management/access-forms/<str:kind>/template/', AccessFormTemplateView.as_view(), name='access_form_template'),
     path('class-management/graduated-students/lookup/', GraduatedStudentLookupView.as_view(), name='graduated_student_lookup'),
-    path('class-management/tuition-settings/', TuitionSettingListView.as_view(), name='tuition_setting_list'),
-    path('class-management/tuition-settings/<int:pk>/', TuitionSettingDetailView.as_view(), name='tuition_setting_detail'),
     path('class-management/discounted-persons/', DiscountedPersonListView.as_view(), name='discounted_person_list'),
     path('class-management/discounted-persons/<int:pk>/', DiscountedPersonDetailView.as_view(), name='discounted_person_detail'),
     path('class-management/students/<int:student_id>/financial-history/', StudentFinancialHistoryView.as_view(), name='student_financial_history'),
@@ -106,6 +105,7 @@ urlpatterns = [
     path('class-management/term-enrollment-comparison/', TermEnrollmentComparisonView.as_view(), name='term_enrollment_comparison'),
     path('class-management/term-enrollment-timeline/', TermEnrollmentTimelineView.as_view(), name='term_enrollment_timeline'),
     path('class-management/term-registration-timing/', TermRegistrationTimingView.as_view(), name='term_registration_timing'),
+    path('class-management/term-preregistration-comparison/', TermPreRegistrationComparisonView.as_view(), name='term_preregistration_comparison'),
     path('class-management/term-retention/', TermRetentionFollowUpView.as_view(), name='term_retention_followup'),
     path('class-management/registered-people/not-coming/', TermRegisteredPersonNotComingView.as_view(), name='term_registered_person_not_coming'),
     path('class-management/level-progression-skips/', LevelProgressionSkipReportView.as_view(), name='level_progression_skips'),
@@ -114,6 +114,8 @@ urlpatterns = [
     path('class-management/dropout-extract/commit/', DropoutExtractCommitView.as_view(), name='dropout_extract_commit'),
     path('class-management/dropout-extract/lists/', DropoutExtractListView.as_view(), name='dropout_extract_lists'),
     path('class-management/dropout-extract/reference/', DropoutExtractReferenceView.as_view(), name='dropout_extract_reference'),
+    path('class-management/dropout-extract/lists/reconcile/', DropoutExtractReconcileView.as_view(), name='dropout_extract_reconcile'),
+    path('class-management/dropout-extract/lists/reconcile-fix/', DropoutExtractReconcileFixView.as_view(), name='dropout_extract_reconcile_fix'),
     path('class-management/dropout-extract/lists/refresh-preview/', DropoutExtractListRefreshPreviewView.as_view(), name='dropout_extract_list_refresh_preview'),
     path('class-management/dropout-extract/lists/refresh-confirm/', DropoutExtractListRefreshConfirmView.as_view(), name='dropout_extract_list_refresh_confirm'),
     path('class-management/dropout-extract/register-options/', DropoutExtractRegisterOptionsView.as_view(), name='dropout_extract_register_options'),

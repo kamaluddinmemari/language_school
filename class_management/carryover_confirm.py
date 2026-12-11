@@ -21,6 +21,7 @@ from .disciplinary import person_reasons
 from .models import ClassSlotEnrollment, DropoutExtractList
 from .teacher_status import teacher_status
 from .views import ClassSlotExcelImportView
+from .teacher_status import teacher_display as _teacher_display
 
 MAX_ROWS = 5000
 
@@ -79,7 +80,7 @@ def _slot_info(slot):
         return None
     return {
         'level': slot.assigned_level or '', 'class_number': slot.number, 'day': slot.day_type_display or '',
-        'time_slot': slot.time_slot or '', 'teacher': slot.teacher_name or '',
+        'time_slot': slot.time_slot or '', 'teacher': _teacher_display(slot),
     }
 
 
@@ -145,6 +146,110 @@ def match_waiting(term_id, source_term_id, excel_rows):
     return matched, unmatched, len(waiting)
 
 
+_FEMALE_WORDS = ('خانم', 'زن', 'دختر', 'female', 'woman', 'girl')
+_MALE_WORDS = ('آقا', 'مرد', 'پسر', 'male', 'man', 'boy')
+
+
+def _gender_word(value):
+    text = str(value or '').strip().casefold()
+    if not text:
+        return ''
+    if any(text.startswith(word) for word in _FEMALE_WORDS):
+        return 'female'
+    if any(text.startswith(word) for word in _MALE_WORDS):
+        return 'male'
+    return ''
+
+
+def _class_gender_ok(class_item, gender):
+    class_gender = str(class_item.get('gender') or 'mixed')
+    if not gender or class_gender == 'mixed':
+        return True
+    return (class_gender == 'girls' and gender == 'female') or (class_gender == 'boys' and gender == 'male')
+
+
+def _annotate_newcomers(saved, people, classes, excel_rows):
+    """
+    برای هر فرد جدید:
+    - جنسیت: اول از کلاسِ ترم قبل (روز فرد = آقا، روز زوج = خانم)، بعد پروندهٔ سامانه، بعد ستون جنسیت Excel؛
+    - سطح: اگر آزمون تعیین‌سطح ندارد، از آخرین سطح/آخرین ثبت‌نام او حدس زده می‌شود (قابل تغییر در رابط)؛
+    - کلاس پیشنهادی: فقط کلاسِ ترم مقصد که با جنسیت فرد بخواند یا مختلط باشد.
+    """
+    from django.contrib.auth import get_user_model
+    from leads.views import _gender_from_enrolled_slot, _register_class_options
+    from .views import _compute_level_suggestion
+
+    excel_gender = {}
+    for row in excel_rows:
+        gender = _gender_word(row.get('gender') or row.get('sex') or row.get('جنسیت'))
+        if not gender:
+            continue
+        if _code(row.get('national_code')):
+            excel_gender[('c', _code(row.get('national_code')))] = gender
+        if _phone(row.get('phone')):
+            excel_gender[('p', _phone(row.get('phone')))] = gender
+
+    ids = [p['student_id'] for p in people if p.get('student_id')]
+    students = {u.pk: u for u in get_user_model().objects.filter(pk__in=ids)} if ids else {}
+    last_slot = {}
+    if ids:
+        for e in ClassSlotEnrollment.objects.filter(
+            student_id__in=ids, payment_verified=True, class_slot__term__isnull=False,
+        ).exclude(class_slot__term_id=saved.term_id).exclude(
+            is_carryover=True, carryover_confirmed=False,
+        ).select_related('class_slot', 'class_slot__term').order_by(
+            'class_slot__term__year', 'class_slot__term__term_number', 'id',
+        ):
+            last_slot[e.student_id] = e.class_slot
+
+    def level_key(value):
+        return ''.join(str(value or '').split()).replace('_', '').replace('-', '').casefold()
+
+    def pick_class(level, gender):
+        options = [c for c in classes if level_key(c.get('assigned_level')) == level_key(level) and _class_gender_ok(c, gender)]
+        if not options:
+            return None
+
+        def seats(item):
+            try:
+                return int(item.get('real_seats_left', item.get('seats_left')))
+            except (TypeError, ValueError):
+                return -1
+        return max(options, key=lambda c: (seats(c) > 0, seats(c), -int(c.get('number') or 0), -int(c.get('id') or 0)))
+
+    for index, person in enumerate(people):
+        student = students.get(person.get('student_id'))
+        gender, source = _gender_from_enrolled_slot(last_slot.get(person.get('student_id'))), 'کلاس ترم قبل'
+        if not gender and student and student.gender in ('female', 'male'):
+            gender, source = student.gender, 'پروندهٔ زبان‌آموز'
+        if not gender:
+            gender = (excel_gender.get(('c', _code(person.get('national_code')))) or excel_gender.get(('p', _phone(person.get('phone')))) or '')
+            source = 'فایل Excel' if gender else ''
+        person['gender'], person['gender_source'] = gender, source
+
+        placement = str(person.get('placement_level') or '').strip()
+        level, level_source = placement, 'placement' if placement else ''
+        if not level:
+            hint = ''
+            if student:
+                try:
+                    hint = str(_compute_level_suggestion(student).get('level') or '').strip()
+                except Exception:  # حدس سطح نباید پیش‌نمایش را خراب کند
+                    hint = ''
+            hint = hint or str(person.get('unverified_excel_level') or '').strip()
+            if hint and index < 400:
+                try:
+                    _lvl, progressive = _register_class_options(saved.term_id, student, hint, [], gender, progressive_levels=True)
+                except Exception:
+                    progressive = []
+                if progressive:
+                    level, level_source = str(progressive[0].get('assigned_level') or '').strip(), 'previous'
+        person['suggested_level'], person['suggested_level_source'] = level, level_source
+        chosen = pick_class(level, gender) if level else None
+        person['suggested_class_id'] = chosen.get('id') if chosen else None
+        person['suggested_class_number'] = chosen.get('number') if chosen else None
+
+
 def find_newcomers(saved, excel_rows, unmatched):
     """
     افراد Excel که منتظر ثبت‌نام نبوده‌اند و در ترم مقصد پرونده‌ای ندارند (ورودی جدید یا برگشته از ترم‌های قبل)،
@@ -165,6 +270,7 @@ def find_newcomers(saved, excel_rows, unmatched):
             last[e.student_id] = f'{e.class_slot.term.title} — سطح {e.class_slot.assigned_level or "—"}'
     for person in people:
         person['last_enrollment'] = last.get(person.get('student_id'), '')
+    _annotate_newcomers(saved, people, classes, excel_rows)
 
     codes = {_code(p.get('national_code')) for p in people} - {''}
     phone_names = {(_phone(p.get('phone')), _name(p.get('first_name'), p.get('last_name'))) for p in people}

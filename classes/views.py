@@ -861,10 +861,7 @@ class AdminConfirmCompleteView(APIView):
         except ClassRequest.DoesNotExist:
             return Response({'error': 'درخواست پیدا نشد'}, status=status.HTTP_404_NOT_FOUND)
 
-        total = class_request.active_session_count
-        held = class_request.sessions.filter(held=True, is_cancelled=False).count()
-        if held < total:
-            return Response({'error': f'ابتدا برگزاری همه جلسات را ثبت کنید ({held} از {total})'}, status=status.HTTP_400_BAD_REQUEST)
+        # پایان کلاس بدون پیش‌شرطِ ثبت/برگزاری جلسات مجاز است (در لیست پایان‌یافته‌ها نارنجی نمایش داده می‌شود).
         class_request.is_completed = True
         class_request.status = ClassRequest.Status.COMPLETED
         class_request.save()

@@ -77,6 +77,12 @@ class Term(models.Model):
         null=True, blank=True,
         help_text='تاریخ شروع پیش‌ثبت‌نام این ترم؛ از همین تاریخ و به‌مدت یک هفته، این ترم «ترم جاری» حساب می‌شود (معیار اصلی انتخاب ترم)',
     )
+    pre_registration_tuition = models.PositiveIntegerField(
+        default=0, help_text='شهریهٔ هر نفر در بازهٔ پیش‌ثبت‌نام (تومان)',
+    )
+    regular_tuition = models.PositiveIntegerField(
+        default=0, help_text='شهریهٔ هر نفر خارج از بازهٔ پیش‌ثبت‌نام (تومان)',
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     missed_exam_archived_at = models.DateTimeField(null=True, blank=True, help_text='زمان انتقال خودکار فهرست آزمون‌نداده‌ها به بایگانی پس از ثبت نتیجهٔ تماس همهٔ ردیف‌ها')
 
@@ -108,6 +114,11 @@ class Term(models.Model):
 
     def in_pre_registration(self, today):
         return bool(self.pre_registration_start and self.pre_registration_start <= today <= self.pre_registration_end)
+
+    def tuition_for_registration(self, registered_on=None):
+        """Return the tariff configured for this term on the registration date."""
+        registered_on = registered_on or timezone.localdate()
+        return int(self.pre_registration_tuition or 0) if self.in_pre_registration(registered_on) else int(self.regular_tuition or 0)
 
     @property
     def start_date_jalali(self):
@@ -587,39 +598,6 @@ class TermRetentionFollowUp(models.Model):
 
     def __str__(self):
         return f"{self.student.get_full_name()} — {self.previous_term} → {self.current_term}"
-
-
-class TuitionSetting(models.Model):
-    """
-    شهریه‌ی مصوب هر سطح به تفکیک گروه سنی (کودک/نوجوان/بزرگسال) — همان گروه‌بندی سنی‌ای که در
-    اپ level_tests استفاده می‌شود. موقع ثبت‌نام، با توجه به سطحِ کلاس و گروه سنی دانش‌آموز
-    (از روی آخرین آزمون تعیین‌سطحِ تکمیل‌شده‌اش)، این مبلغ به‌عنوان پیش‌فرض پیشنهاد می‌شود.
-    """
-    level = models.CharField(max_length=20, choices=get_all_level_choices)
-    age_group = models.CharField(max_length=10, choices=LevelTest.AgeGroup.choices)
-    amount = models.PositiveIntegerField(default=0, help_text='شهریه‌ی مصوب (تومان)')
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        ordering = ['level', 'age_group']
-        constraints = [
-            models.UniqueConstraint(fields=['level', 'age_group'], name='unique_tuition_per_level_age_group')
-        ]
-
-    @property
-    def level_display(self):
-        return dict(get_all_level_choices()).get(self.level, self.level)
-
-    @property
-    def age_group_display(self):
-        return self.get_age_group_display()
-
-    @property
-    def updated_at_jalali(self):
-        return _jalali(self.updated_at)
-
-    def __str__(self):
-        return f"{self.level} / {self.get_age_group_display()}: {self.amount}"
 
 
 class DiscountedPerson(models.Model):

@@ -8,6 +8,7 @@ from rest_framework.views import APIView
 from accounts.models import User
 from accounts.menu_permissions import can_edit_menu
 from .models import MissedExamFollowup, Term, infer_age_group_from_level
+from .teacher_status import teacher_display as _teacher_display
 
 
 def _allowed(user):
@@ -134,7 +135,7 @@ def _class_schedule(row):
         day_text = '، '.join(weekday_fa.get(day, str(day)) for day in days) or slot.get_day_type_display()
         result.append({
             'class_number': slot.number,
-            'teacher': (slot.teacher_name or '').strip() or 'نامشخص',
+            'teacher': _teacher_display(slot) or 'نامشخص',
             'days': day_text,
             'time': slot.time_slot or 'نامشخص',
         })

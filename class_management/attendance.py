@@ -6,6 +6,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from .models import ClassAttendance, ClassSlot, ClassSlotEnrollment, TeacherSessionEvent, Term, infer_age_group_from_level
+from .teacher_status import teacher_display as _teacher_display
 
 
 DEFAULT_SESSION_COUNT = 15
@@ -238,7 +239,10 @@ def roster_attendance_payload(slot, session_count=DEFAULT_SESSION_COUNT):
             attendance_by_student.setdefault(row.student_id, {})[(row.date.isoformat(), row.session_in_day)] = row
 
     from .models import WeakStudent
-    weak_ids = set(WeakStudent.objects.filter(class_slot=slot, status='active').values_list('student_id', flat=True))
+    # تا وقتی فرد در فهرست دانش‌آموزان ضعیف (فعال) است، علامت ◆ در همهٔ کلاس‌ها و ترم‌های بعدی هم می‌ماند.
+    weak_ids = set(WeakStudent.objects.filter(
+        status='active', student_id__in=[enrollment.student_id for enrollment in enrolled],
+    ).values_list('student_id', flat=True))
     roster = []
     roster_student_ids = set()
     for enrollment in enrolled:
@@ -357,6 +361,7 @@ def roster_attendance_payload(slot, session_count=DEFAULT_SESSION_COUNT):
         'level': slot.assigned_level,
         'age_group': infer_age_group_from_level(slot.assigned_level),
         'teacher_name': slot.teacher_name,
+        'teacher_display': _teacher_display(slot),
         'gender': slot.gender,
         'gender_display': slot.get_gender_display(),
         'session_dates': sessions,

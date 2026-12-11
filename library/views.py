@@ -497,7 +497,9 @@ class BookOrderNeedsView(APIView):
             used_keys.update(count_keys)
             total_people = len(students)
             percent = int(book.purchase_percent or 100)
-            need = fc.purchase_students(total_people, percent)
+            gross_need = fc.purchase_students(total_people, percent)
+            sold_after_prereg = fc.preregistration_sales(ctx).get(book.id, 0)
+            need = max(0, gross_need - sold_after_prereg)  # فروش از شروع پیش‌ثبت‌نام = خریداران ترم بعد؛ از نیاز کم می‌شود
             stock = book.current_stock
             shown = covered_keys(book, count_keys) or count_keys
             first = info[shown[0]]
@@ -505,7 +507,7 @@ class BookOrderNeedsView(APIView):
                 'sort': (position[shown[0]], book.sort_order, book.title),
                 'levels': range_labels(shown), 'count_levels': [info[k].code for k in count_keys],
                 'group': first.age_group, 'group_label': group_labels.get(first.age_group, first.age_group),
-                'students': total_people, 'purchase_percent': percent, 'purchase_students': need, 'book_id': book.id, 'book_title': book.title, 'stock': stock,
+                'students': total_people, 'purchase_percent': percent, 'purchase_students': need, 'purchase_students_gross': gross_need, 'sold_since_preregistration': sold_after_prereg, 'book_id': book.id, 'book_title': book.title, 'stock': stock,
                 'shortage': max(0, need - max(stock, 0)), **gender_counts(count_keys),
             })
         rows.sort(key=lambda r: r['sort'])

@@ -14,3 +14,12 @@ from django.core.asgi import get_asgi_application
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'core.settings')
 
 application = get_asgi_application()
+
+# زمان‌بند داخلی بکاپ خودکار (بدون نیاز به باز بودن پنل؛ نوبت‌های ازدست‌رفته را بعد از روشن‌شدن جبران می‌کند)
+try:
+    from core.backup_scheduler import start as _start_backup_scheduler
+    _start_backup_scheduler()
+except Exception:  # شروع سرور نباید به‌خاطر زمان‌بند بکاپ متوقف شود
+    import logging
+    logging.getLogger(__name__).exception('راه‌اندازی زمان‌بند بکاپ ناموفق بود')
+

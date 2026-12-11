@@ -1,19 +1,22 @@
 from rest_framework import serializers
 from .models import NewLead, NewLeadFollowup, UnregisteredStudent, UnregisteredStudentFollowup, Debtor, DebtorFollowup, DiscountedPerson, normalize_national_code, normalize_phone
+from class_management.teacher_status import teacher_display as _teacher_display
 
 
 def current_unregistered_tuition(item, tariff_cache=None):
-    """تعرفهٔ فعلیِ سطح را برمی‌گرداند؛ در نبود تعرفه، مبلغ ثبت‌شدهٔ فرد ملاک است."""
+    """تعرفهٔ ترمِ فعلیِ فرد را برمی‌گرداند؛ در نبود تعرفه، مبلغ ثبت‌شدهٔ فرد ملاک است."""
     level = getattr(item, 'latest_level', None) or getattr(item, 'class_level', '')
     if level:
         try:
-            if tariff_cache is not None and level in tariff_cache:
-                current_amount = tariff_cache[level]
+            term = getattr(item, 'term', None)
+            key = (getattr(item, 'term_id', None), level)
+            if tariff_cache is not None and key in tariff_cache:
+                current_amount = tariff_cache[key]
             else:
                 from class_management.carryover import _tuition_for_level
-                current_amount = int(_tuition_for_level(level) or 0)
+                current_amount = int(_tuition_for_level(level, term) or 0)
                 if tariff_cache is not None:
-                    tariff_cache[level] = current_amount
+                    tariff_cache[key] = current_amount
             if current_amount > 0:
                 return current_amount
         except Exception:
@@ -284,7 +287,7 @@ def _slot_desc(slot):
     parts = [f'کلاس {slot.number}']
     if slot.assigned_level:
         parts.append(f'سطح {slot.assigned_level}')
-    parts.append(f'استاد {slot.teacher_name or "نامشخص"}')
+    parts.append(f'استاد {_teacher_display(slot) or "نامشخص"}')
     when = ' '.join(x for x in (_slot_day_text(slot), slot.time_slot) if x)
     parts.append(f'ساعت {when}' if when else 'ساعت نامشخص')
     return '، '.join(parts)
@@ -581,7 +584,7 @@ class UnregisteredStudentSerializer(serializers.ModelSerializer):
 
     def get_class_slot_teacher(self, obj):
         slot = self._current_slot(obj)
-        return (slot.teacher_name or '') if slot else ''
+        return _teacher_display(slot) if slot else ''
 
     status_display = serializers.CharField(source='get_status_display', read_only=True)
     created_at_jalali = serializers.ReadOnlyField()
@@ -919,7 +922,7 @@ class DebtorSerializer(serializers.ModelSerializer):
 
     def get_class_slot_teacher(self, obj):
         slot = self._debtor_info(obj)[0]
-        return (slot.teacher_name or '') if slot else ''
+        return _teacher_display(slot) if slot else ''
 
     def get_class_status(self, obj):
         return self._debtor_info(obj)[1][0]

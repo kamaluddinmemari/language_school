@@ -62,7 +62,7 @@ def _config_path():
 
 def _default_config():
     root, *_ = _tool_paths()
-    return {"destination": "", "mode": "quick", "schedule_mode": "quick", "schedule_enabled": False, "frequency": "daily", "time": "02:00", "multiple_times_enabled": False, "extra_times": [], "weekday": 0, "encryption_enabled": False, "encryption_secret_protected": "", "project_root": str(root), "python_executable": sys.executable}
+    return {"destination": "", "mode": "quick", "schedule_mode": "quick", "schedule_enabled": False, "frequency": "daily", "time": "02:00", "multiple_times_enabled": False, "extra_times": [], "weekday": 0, "schedule_since": "", "encryption_enabled": False, "encryption_secret_protected": "", "project_root": str(root), "python_executable": sys.executable}
 
 
 def _public_config(config):
@@ -92,6 +92,45 @@ def _write_config(config):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _schedule_baseline(config):
+    """نوبت‌های قبل از این لحظه «ازدست‌رفته» حساب نمی‌شوند (مثلاً لحظهٔ فعال‌سازی/تغییر زمان‌بندی)."""
+    try:
+        value = datetime.fromisoformat(str(config.get("schedule_since") or ""))
+        return value.astimezone().replace(tzinfo=None) if value.tzinfo else value
+    except ValueError:
+        pass
+    try:
+        return datetime.fromtimestamp(_config_path().stat().st_mtime)
+    except OSError:
+        return datetime.now()
+
+
+def _last_success_paths():
+    paths = [_job_dir() / "scheduled-last-success.txt"]
+    local = os.environ.get("LOCALAPPDATA")
+    if local:  # فایلی که اسکریپت PowerShell قدیمی/فعلی می‌نویسد
+        paths.append(Path(local) / "LanguageSchoolBackup" / "last-success.txt")
+    return paths
+
+
+def _read_last_success():
+    """زمان شروع آخرین بکاپ خودکار موفق (ساعت محلی)؛ در نبود هیچ سابقه‌ای None."""
+    found = []
+    for path in _last_success_paths():
+        try:
+            found.append(datetime.strptime(path.read_text(encoding="utf-8-sig").strip(), "%Y-%m-%dT%H:%M:%S"))
+        except (OSError, ValueError):
+            pass
+    return max(found) if found else None
+
+
+def _write_last_success(moment):
+    path = _job_dir() / "scheduled-last-success.txt"
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp.write_text(moment.strftime("%Y-%m-%dT%H:%M:%S"), encoding="ascii")
     os.replace(tmp, path)
 
 
@@ -360,13 +399,13 @@ def _record_history(job_id, job, source="manual", destination=""):
             "time": now.isoformat(timespec="seconds"),
             "started_at": job.get("created_at"),
             "duration_seconds": max(0, round(now.timestamp() - started)) if started else None,
-            "source": source,
+            "source": job.get("source") or source,
             "state": state,
             "mode": job.get("mode"),
             "destination": job.get("destination") or destination,
             "output": job.get("output"),
             "output_size": job.get("output_size"),
-            "message": job.get("message"),
+            "message": " ".join(part for part in (job.get("message"), job.get("note")) if part),
             "error": "" if state == "completed" else str(job.get("error") or job.get("error_detail") or ""),
             "details": "" if state == "completed" else "\n".join(progress[-15:] + output_lines[-300:])[-20000:],
             "return_code": job.get("return_code"),
@@ -436,7 +475,7 @@ def _log_tail(path, limit=6000):
         return ""
 
 
-def _start_job(mode, destination, action="backup", archive_path=None, password=None, cleanup_archive=False, preview_id=None, expected_archive_sha256=None):
+def _start_job(mode, destination, action="backup", archive_path=None, password=None, cleanup_archive=False, preview_id=None, expected_archive_sha256=None, source="manual", note=""):
     if os.name != "nt":
         raise ValueError("اجرای بکاپ به مسیر محلی ویندوز فقط روی Windows فعال است.")
     root, script, *_ = _tool_paths()
@@ -463,6 +502,10 @@ def _start_job(mode, destination, action="backup", archive_path=None, password=N
             raise RuntimeError("یک عملیات بکاپ/بازیابی دیگر در حال شروع است؛ کمی بعد دوباره تلاش کنید.") from exc
         progress_path = jobs / f"{job_id}.json"
         state = {"id": job_id, "state": "queued", "percent": 0, "message": "در صف اجرا", "mode": mode, "created_at": datetime.now().isoformat(), "action": action, "server_pid": os.getpid(), "destination": destination}
+        if source != "manual":
+            state["source"] = source
+        if note:
+            state["note"] = note
         if preview_id:
             state["preview_id"] = preview_id
         if archive_path:
@@ -551,7 +594,13 @@ def _start_job(mode, destination, action="backup", archive_path=None, password=N
             except Exception:
                 pass
             if action == "backup":
-                _record_history(job_id, _read_job(job_id) or {**state, "state": "failed"})
+                final_job = _read_job(job_id) or {**state, "state": "failed"}
+                _record_history(job_id, final_job)
+                if source == "automatic" and final_job.get("state") == "completed":
+                    try:
+                        _write_last_success(datetime.fromisoformat(state["created_at"]))
+                    except Exception:
+                        logging.getLogger(__name__).exception("ثبت زمان آخرین بکاپ خودکار موفق ناموفق بود")
             _RUNNING_JOBS.discard(job_id)
             current_job = _read_job(job_id) or {}
             if archive_path and (cleanup_archive or (action == "preview" and current_job.get("state") in ("failed", "cancelled"))):
@@ -646,6 +695,10 @@ class SystemBackupConfigView(APIView):
                 raise ValueError("روز هفته معتبر نیست.")
             config["schedule_enabled"] = enabled
             config["project_root"] = str(_project_root())
+            schedule_keys = ("schedule_enabled", "frequency", "time", "weekday", "multiple_times_enabled", "extra_times")
+            if enabled and any(config.get(key) != old.get(key) for key in schedule_keys):
+                # نوبت‌های قبل از لحظهٔ فعال‌سازی/تغییر زمان‌بندی نباید «ازدست‌رفته» تلقی و فوراً اجرا شوند.
+                config["schedule_since"] = datetime.now().isoformat(timespec="seconds")
             _write_config(config)
             if os.name == "nt":
                 _, _, apply_script, _ = _tool_paths()

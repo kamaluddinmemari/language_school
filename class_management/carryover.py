@@ -13,7 +13,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from .models import ClassSlot, ClassSlotEnrollment, DropoutExtractList, TuitionSetting, WalletTransaction, infer_age_group_from_level
+from .models import ClassSlot, ClassSlotEnrollment, DropoutExtractList, WalletTransaction, Term, get_latest_term_for_pre_registration
 
 AWAITING_LABEL = 'منتظر ثبت‌نام'
 DEBTOR_CARRY_DESCRIPTION = 'دانش‌آموز انتقالی از ترم قبل — در دست بررسی و منتظر ثبت‌نام'
@@ -31,13 +31,10 @@ def gray_enrollments(student, term_id):
     ).select_related('class_slot')
 
 
-def _tuition_for_level(level):
-    level = str(level or '').strip()
-    if not level:
-        return 0
-    age_group = infer_age_group_from_level(level)
-    setting = TuitionSetting.objects.filter(level=level, age_group=age_group).first() if age_group else None
-    return int(setting.amount) if setting else 0
+def _tuition_for_level(level, term=None, registered_on=None):
+    """Compatibility helper: return the active term's configured registration tariff."""
+    term = term or get_latest_term_for_pre_registration()
+    return term.tuition_for_registration(registered_on) if term else 0
 
 
 def _find_awaiting_debtors(student, term_id):
@@ -77,7 +74,7 @@ def create_awaiting_debtor(student, target_slot, source_term, user=None):
         with transaction.atomic():
             return Debtor.objects.create(
                 first_name=student.first_name, last_name=student.last_name, phone=student.phone or '',
-                class_level=target_slot.assigned_level or '', debt_amount=_tuition_for_level(target_slot.assigned_level),
+                class_level=target_slot.assigned_level or '', debt_amount=_tuition_for_level(target_slot.assigned_level, target_slot.term),
                 description=DEBTOR_CARRY_DESCRIPTION, term_id=term_id, student=student,
                 awaiting_registration=True, carried_from_term=source_term, source_slot=target_slot, created_by=user,
             )

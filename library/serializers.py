@@ -17,6 +17,7 @@ class BookSerializer(serializers.ModelSerializer):
     forecast_text = serializers.SerializerMethodField()
     predicted_is_manual = serializers.SerializerMethodField()
     order_needed = serializers.SerializerMethodField()
+    sold_since_preregistration = serializers.SerializerMethodField()
     purchase_students = serializers.SerializerMethodField()
     total_sales_quantity = serializers.ReadOnlyField()
     total_sales_revenue = serializers.ReadOnlyField()
@@ -34,7 +35,7 @@ class BookSerializer(serializers.ModelSerializer):
             'initial_stock', 'current_stock', 'predicted_students', 'predicted_need',
             'predicted_override', 'extra_copies', 'purchase_percent', 'purchase_students', 'forecast_levels', 'forecast_levels_effective', 'forecast_levels_default',
             'forecast_auto', 'forecast_breakdown', 'forecast_term_id', 'forecast_term_title', 'forecast_text',
-            'predicted_is_manual', 'order_needed', 'sort_order',
+            'predicted_is_manual', 'order_needed', 'sold_since_preregistration', 'sort_order',
             'unit_price', 'purchase_price', 'stock_value',
             'total_sales_quantity', 'total_sales_revenue',
             'total_stock_added', 'total_units_acquired', 'total_cost', 'cost_of_goods_sold', 'total_profit',
@@ -74,8 +75,15 @@ class BookSerializer(serializers.ModelSerializer):
         """تعداد دانشجویانی که برای آن‌ها کتاب خریده می‌شود = ceil(پیش‌بینی × درصد خرید / ۱۰۰)"""
         return fc.purchase_students(self._effective(obj), obj.purchase_percent)
 
+    def get_sold_since_preregistration(self, obj):
+        """فروش همین کتاب از شروع پیش‌ثبت‌نام ترم بعد (خریدارانِ ترم بعد)."""
+        ctx, _auto, _levels = self._fc(obj)
+        return fc.preregistration_sales(ctx).get(obj.pk, 0)
+
     def get_order_needed(self, obj):
-        return max(0, self.get_purchase_students(obj) + int(obj.extra_copies or 0) - int(obj.current_stock or 0))
+        # هر کتابی که از شروع پیش‌ثبت‌نام فروخته شده از تعداد مورد نیازش کم می‌شود
+        need = max(0, self.get_purchase_students(obj) - self.get_sold_since_preregistration(obj))
+        return max(0, need + int(obj.extra_copies or 0) - int(obj.current_stock or 0))
 
     def validate_purchase_percent(self, value):
         if value is None or not 1 <= int(value) <= 100:

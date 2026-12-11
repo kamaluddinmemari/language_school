@@ -31,6 +31,20 @@ def teacher_status(slot, previous=''):
     return {'name': name, 'previous': previous, 'confirmed': confirmed, 'label': label}
 
 
+def teacher_display(slot, previous=''):
+    """متن نمایشی استاد: تا قطعی نشدن استاد ترم بعد «قطعی نشده» + نام استاد ترم قبل."""
+    if slot is None:
+        return ''
+    st = teacher_status(slot, previous)
+    if not st['name']:
+        return ''
+    if st['confirmed']:
+        return st['name']
+    if st['previous']:
+        return f"قطعی نشده (استاد ترم قبل: {st['previous']})"
+    return 'قطعی نشده'
+
+
 def apply_teacher_labels(saved, rows):
     """ستون استادِ لیست انتقالی را با وضعیت زندهٔ استاد ترم بعد جایگزین می‌کند (فقط برای نمایش)."""
     ids = {row.get('student_id') for row in rows if row.get('student_id')}

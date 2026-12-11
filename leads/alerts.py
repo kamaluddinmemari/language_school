@@ -1,3 +1,4 @@
+from class_management.teacher_status import teacher_display as _teacher_display
 """هشدار «فرد کلاً نیامده» و «فرد در کلاس دیگری پیدا شد» (اپ مدیریت کلاس‌ها ↔ پنل وب)."""
 NEVER_CAME_NOTE = 'فرد از ابتدا سر کلاس نبوده؛ ممکن است سر کلاس اشتباهی باشد یا کلاً نیامده باشد'
 
@@ -9,7 +10,7 @@ def slot_detail_text(slot):
     day = getattr(slot, 'day_type_display', None) or slot.get_day_type_display() or '—'
     return ' | '.join([
         f'کلاس {slot.number}', f'سطح: {slot.assigned_level or "نامشخص"}', f'روز: {day}',
-        f'ساعت: {slot.time_slot or "نامشخص"}', f'استاد: {slot.teacher_name or "نامشخص"}',
+        f'ساعت: {slot.time_slot or "نامشخص"}', f'استاد: {_teacher_display(slot) or "نامشخص"}',
     ])
 
 

@@ -28,6 +28,34 @@ $progressDir = Join-Path (Split-Path $projectRoot -Parent) '.system_backup_jobs'
 New-Item -ItemType Directory -Path $progressDir -Force | Out-Null
 $progressFile = Join-Path $progressDir 'automatic.json'
 $historyFile = Join-Path $progressDir 'backup-history.jsonl'
+# نوبت‌های قبل از لحظهٔ فعال‌سازی/تغییر زمان‌بندی «ازدست‌رفته» حساب نمی‌شوند.
+if ($config.schedule_since) {
+    $since = [datetime]::MinValue
+    if ([datetime]::TryParseExact([string]$config.schedule_since, 's', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$since) -and $slot -le $since) { exit 0 }
+}
+# هم‌زمان فقط یک نمونه از این اسکریپت اجرا شود (قفل تا پایان پردازه نگه داشته می‌شود).
+try {
+    $script:runnerLock = [System.IO.File]::Open((Join-Path $progressDir 'scheduled-runner.lock'), [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+} catch { exit 0 }
+function ConvertTo-LocalDate($Value) {
+    $parsed = [datetime]::MinValue
+    if ($Value -is [datetime]) { $parsed = $Value }
+    elseif (-not [datetime]::TryParse([string]$Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeLocal, [ref]$parsed)) { return $null }
+    if ($parsed.Kind -eq [DateTimeKind]::Utc) { return $parsed.ToLocalTime() }
+    return $parsed
+}
+# اگر زمان‌بند داخلی Django همین الان بکاپ می‌گیرد، تکرارش نکن.
+$activeLock = Join-Path $progressDir 'active.lock'
+if (Test-Path -LiteralPath $activeLock -PathType Leaf) {
+    try {
+        $activeId = ((Get-Content -LiteralPath $activeLock -Raw -ErrorAction Stop).Trim() -split '\|')[0]
+        $activeJob = Get-Content -LiteralPath (Join-Path $progressDir "$activeId.json") -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+        if ($activeJob.state -in @('queued', 'running')) {
+            $stamp = ConvertTo-LocalDate $(if ($activeJob.updated_at) { $activeJob.updated_at } else { $activeJob.created_at })
+            if ($stamp -and ((Get-Date) - $stamp).TotalMinutes -lt 15) { exit 0 }
+        }
+    } catch { }
+}
 $details = New-Object System.Collections.Generic.List[string]
 function Write-History([string]$State, [string]$Message, [string]$ErrorText = '', $Result = $null, $ReturnCode = $null) {
     try {
@@ -55,9 +83,11 @@ trap {
     break
 }
 $stateFile = Join-Path $localLogDir 'last-success.txt'
-if (Test-Path -LiteralPath $stateFile -PathType Leaf) {
+$sharedStateFile = Join-Path $progressDir 'scheduled-last-success.txt'
+foreach ($candidateState in @($stateFile, $sharedStateFile)) {
+    if (-not (Test-Path -LiteralPath $candidateState -PathType Leaf)) { continue }
     $last = [datetime]::MinValue
-    $text = (Get-Content -LiteralPath $stateFile -Raw).Trim()
+    $text = (Get-Content -LiteralPath $candidateState -Raw).Trim()
     if ([datetime]::TryParseExact($text, 's', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$last)) {
         # تاریخ آینده (ساعت اشتباه سیستم) نباید بکاپ‌های بعدی را متوقف کند.
         if ($last -ge $slot -and $last -le $now) { exit 0 }
@@ -121,7 +151,9 @@ else {
     Write-History $failState $failureMessage $reason $result $exitCode
 }
 if ($exitCode -eq 0) {
-    Set-Content -LiteralPath $stateFile -Value ($now.ToString('s', [Globalization.CultureInfo]::InvariantCulture)) -Encoding ASCII
+    $stamp = $now.ToString('s', [Globalization.CultureInfo]::InvariantCulture)
+    Set-Content -LiteralPath $stateFile -Value $stamp -Encoding ASCII
+    Set-Content -LiteralPath $sharedStateFile -Value $stamp -Encoding ASCII
     Write-BackupLog $(if ($isCatchUp) { "بکاپ زمان‌بندی‌شده با اجرای جبرانی موفق شد؛ علت: نوبت قبلی در $($slot.ToString('yyyy-MM-dd HH:mm')) اجرا نشده بود." } else { 'بکاپ زمان‌بندی‌شده با موفقیت تمام شد.' })
 }
 else { Write-BackupLog "ERROR: بکاپ ناموفق بود؛ کد خروج $exitCode" }

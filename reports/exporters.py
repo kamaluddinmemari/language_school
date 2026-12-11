@@ -4,6 +4,7 @@
 import io
 from django.utils import timezone
 import jdatetime
+from core.excel_font import apply_excel_font
 
 
 def _now_jalali_str():
@@ -69,6 +70,7 @@ def build_excel(spec, rows, totals, report_meta=None):
         max_len = max([len(str(col.header))] + [len(str(row.get(col.key, ''))) for row in rows]) if rows else len(col.header)
         ws.column_dimensions[chr(64 + idx) if idx <= 26 else 'A'].width = min(max(max_len + 4, 12), 40)
 
+    apply_excel_font(wb)
     buf = io.BytesIO()
     wb.save(buf)
     buf.seek(0)

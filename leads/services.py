@@ -20,14 +20,13 @@ def _same_person(record, student):
 
 def create_carryover_debtor(student, source_term, target_slot):
     """Create/update the target-term debt tracker for a roster-only carryover."""
-    from class_management.models import DiscountedPerson, TuitionSetting, infer_age_group_from_level
+    from class_management.models import DiscountedPerson
 
     level = str(target_slot.assigned_level or '').strip()
-    age_group = infer_age_group_from_level(level) if level else ''
-    tuition = TuitionSetting.objects.filter(level=level, age_group=age_group).first() if level and age_group else None
+    tuition_amount = target_slot.term.tuition_for_registration() if target_slot.term_id else 0
     discount = DiscountedPerson.objects.filter(student=student).order_by('-updated_at').first()
     discount_percent = discount.discount_percent if discount else 0
-    amount = round(tuition.amount * (100 - discount_percent) / 100) if tuition else 0
+    amount = round(tuition_amount * (100 - discount_percent) / 100)
     phone = (student.phone or '').strip() or f'ID{student.pk}'
 
     debtor = None

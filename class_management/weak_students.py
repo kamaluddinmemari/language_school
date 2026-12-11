@@ -20,6 +20,7 @@ from .models import (
 from .models import WeakStudentDelivery, WeakStudentParentCall
 from .weak_plan import SESSION_COUNT, build_plan, quiz_session_map
 from .weak_schedule import delivery_info, delivery_stats, jal_dt, plan_target
+from .teacher_status import teacher_display as _teacher_display
 
 AGE_LABELS = {'kids': 'کودکان', 'teen': 'نوجوانان', 'adult': 'بزرگسالان'}
 
@@ -83,7 +84,7 @@ def serialize(w, with_archive=False, memo=None, with_delivery=False):
         'term_id': w.term_id, 'term_title': w.term.title,
         'class_slot_id': w.class_slot_id, 'class_number': slot.number if slot else None,
         'day': slot.day_type_display if slot else '', 'time_slot': slot.time_slot if slot else '',
-        'teacher': (slot.teacher_name if slot else '') or '',
+        'teacher': _teacher_display(slot) if slot else '',
         'extra_kind': w.extra_kind, 'extra_online': w.extra_online, 'extra_sessions': w.extra_sessions,
         'extra_payment_status': extra_participant.payment_status if extra_participant else '',
         'extra_price': w.extra_price, 'extra_group_session_id': w.extra_group_session_id,
@@ -238,7 +239,7 @@ class WeakStudentSearchView(APIView):
                 'student_id': e.student_id, 'name': e.student.get_full_name().strip(),
                 'national_code': e.student.national_code or '', 'phone': e.student.phone or '',
                 'level': slot.assigned_level or '', 'class_number': slot.number, 'class_slot_id': slot.pk,
-                'day': slot.day_type_display or '', 'time_slot': slot.time_slot or '', 'teacher': slot.teacher_name or '',
+                'day': slot.day_type_display or '', 'time_slot': slot.time_slot or '', 'teacher': _teacher_display(slot),
                 'already_weak': e.student_id in active, 'previously_weak': _archive(e.student_id),
             })
             if len(results) >= 15:
