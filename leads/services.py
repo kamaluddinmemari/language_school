@@ -71,3 +71,58 @@ def mark_student_registered(student, term):
             record.status = UnregisteredStudent.Status.REGISTERED
             record.registered_at = now
             record.save(update_fields=['status', 'registered_at', 'updated_at'])
+
+
+def auto_register_waiting_leads():
+    """
+    هر فردِ «در انتظار پیگیری» در لیست انتظار ورودی‌های جدید که (از هر راهی: ثبت در کلاس، ثبت‌نام مستقیم، اپ،
+    اکسل، تأیید ریزشی/انتقالی، ...) ثبت‌نام قطعی در کلاسِ ترمِ خودش یا ترم‌های بعدتر دارد، خودکار «ثبت‌نام شد» می‌شود
+    و از لیست انتظار خارج می‌شود. تطبیق: کدملی؛ در نبود آن، نام‌ونام‌خانوادگی + موبایل. برمی‌گرداند: تعداد افراد خارج‌شده.
+    """
+    from class_management.models import ClassSlotEnrollment, get_current_term
+    from .models import NewLead, normalize_national_code, normalize_phone
+    pending = list(NewLead.objects.filter(status=NewLead.Status.PENDING).select_related('term'))
+    if not pending:
+        return 0
+    fallback_term = get_current_term()
+
+    def lead_start(lead):
+        term = lead.term or fallback_term
+        return getattr(term, 'start_date', None)
+
+    starts = [d for d in (lead_start(l) for l in pending) if d]
+    if not starts:
+        return 0
+    enrollments = (
+        ClassSlotEnrollment.objects.filter(payment_verified=True, class_slot__term__start_date__gte=min(starts))
+        .exclude(is_carryover=True, carryover_confirmed=False)
+        .select_related('student', 'class_slot__term')
+    )
+    by_code, by_name_phone = {}, {}
+    for e in enrollments:
+        st, start = e.student, e.class_slot.term.start_date if e.class_slot.term_id else None
+        if not start:
+            continue
+        code = normalize_national_code(getattr(st, 'national_code', '') or '')
+        phone = normalize_phone(getattr(st, 'phone', '') or '')
+        if code:
+            by_code[code] = max(by_code.get(code, start), start)
+        if phone:
+            key = ((st.first_name or '').strip().casefold(), (st.last_name or '').strip().casefold(), phone)
+            by_name_phone[key] = max(by_name_phone.get(key, start), start)
+    done = []
+    for lead in pending:
+        need = lead_start(lead)
+        if not need:
+            continue
+        code = normalize_national_code(lead.national_code or '')
+        reached = by_code.get(code) if code else None
+        if reached is None:
+            reached = by_name_phone.get(((lead.first_name or '').strip().casefold(), (lead.last_name or '').strip().casefold(), normalize_phone(lead.phone or '')))
+        if reached is not None and reached >= need:
+            done.append(lead.id)
+    if done:
+        NewLead.objects.filter(id__in=done, status=NewLead.Status.PENDING).update(
+            status=NewLead.Status.REGISTERED, registered_at=timezone.now(), no_response=False,
+        )
+    return len(done)

@@ -1,5 +1,6 @@
 from django.urls import path
 from .views import (
+    EmployeeFollowupActiveView,
     PersonFinanceStatusView,
     NewLeadListView, NewLeadTermStatsView, NewLeadDetailView, NewLeadActionView, NewLeadRegisterView, NewLeadRegisterOptionsView,
     UnregisteredStudentListView, UnregisteredStudentDetailView, WaitingTransferView, ClearFollowupLabelsView,
@@ -47,6 +48,7 @@ urlpatterns = [
     path('leads/followup-staff/', FollowupStaffListView.as_view(), name='followup_staff_list'),
     path('leads/auto-assign-waiting-list/', AutoAssignWaitingListView.as_view(), name='auto_assign_waiting_list'),
     path('leads/employee-followup-deadline/', EmployeeFollowupDeadlineView.as_view(), name='employee_followup_deadline'),
+    path('leads/employee-followup-active/', EmployeeFollowupActiveView.as_view(), name='employee_followup_active'),
     path('leads/employee-followup-round/', EmployeeFollowupRoundView.as_view(), name='employee_followup_round'),
     path('leads/employee-followup-progress/', EmployeeFollowupProgressView.as_view(), name='employee_followup_progress'),
     path('leads/employee-followup-pause/', EmployeeFollowupPauseView.as_view(), name='employee_followup_pause'),

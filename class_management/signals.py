@@ -9,6 +9,16 @@ def remove_registered_person_from_waiting_list(sender, instance, **kwargs):
     if instance.is_carryover and not instance.carryover_confirmed:
         return
 
+    if not instance.payment_verified:
+        return
+    try:  # مسیر کامل (هر ترمِ هم‌زمان یا بعدتر از ترم سرنخ، همهٔ راه‌های ثبت‌نام)
+        from leads.services import auto_register_waiting_leads
+        auto_register_waiting_leads()
+        return
+    except Exception:
+        import logging
+        logging.getLogger(__name__).exception('auto_register_waiting_leads failed; falling back to per-student match')
+
     from class_management.models import get_current_term, get_latest_term_for_pre_registration
     latest_term = get_latest_term_for_pre_registration() or get_current_term()
     if not latest_term or instance.class_slot.term_id != latest_term.id:

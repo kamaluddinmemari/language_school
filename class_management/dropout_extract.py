@@ -431,6 +431,7 @@ class DropoutExtractFollowUpView(APIView):
             'national_code': item.national_code,
             'assigned_to': item.assigned_to_id,
             'contacted': item.contacted,
+            'no_answer': item.no_answer,
             'not_coming': item.not_coming,
             'contacted_at': item.contacted_at.isoformat() if item.contacted_at else '',
             'note': item.note,
@@ -456,6 +457,42 @@ class DropoutExtractFollowUpView(APIView):
     def get(self, request):
         if not can_edit_menu(request.user, 'class-management'):
             return Response({'error': 'دسترسی ندارید'}, status=status.HTTP_403_FORBIDDEN)
+        no_answer_for = request.query_params.get('no_answer_for')
+        if no_answer_for:
+            # همهٔ افرادی که پاسخگو نبودند، برای این کارمند (از همهٔ لیست‌های ذخیره‌شده)
+            qs = DropoutExtractFollowUp.objects.filter(assigned_to_id=no_answer_for, no_answer=True).select_related('saved_list').order_by('-contacted_at')
+            term_id = request.query_params.get('term_id')
+            if term_id:
+                qs = qs.filter(term_id=term_id)
+            people = []
+            for item in qs:
+                row = {}
+                if item.saved_list_id:
+                    row = next((r for r in (item.saved_list.rows or []) if isinstance(r, dict) and str(r.get('key')) == str(item.national_code)), {}) or {}
+                people.append({
+                    'national_code': item.national_code,
+                    'first_name': row.get('first_name', ''), 'last_name': row.get('last_name', ''),
+                    'phone': row.get('phone', ''), 'level': row.get('level', ''),
+                    'teacher': row.get('teacher', ''), 'list_name': item.saved_list.name if item.saved_list_id else '',
+                    'contacted_at': item.contacted_at.isoformat() if item.contacted_at else None,
+                    'note': item.note,
+                })
+            return Response({'people': people})
+        assigned = request.query_params.get('assigned_lists')
+        if assigned:
+            # لیست‌های ذخیره‌شده‌ای که ردیفی به این کارمند ارجاع شده است (بیشترین ردیف اول)
+            from django.db.models import Count
+            qs = DropoutExtractFollowUp.objects.filter(assigned_to_id=assigned, saved_list__isnull=False)
+            term_id = request.query_params.get('term_id')
+            if term_id:
+                qs = qs.filter(saved_list__term_id=term_id)
+            rows = qs.values('saved_list_id', 'saved_list__name').annotate(n=Count('id')).order_by('-n', '-saved_list_id')
+            unsaved = DropoutExtractFollowUp.objects.filter(assigned_to_id=assigned, saved_list__isnull=True)
+            if term_id:
+                unsaved = unsaved.filter(term_id=term_id)
+            unsaved = unsaved.values('term_id', 'mode').annotate(n=Count('id')).order_by('-n')
+            payload_unsaved = [{'term_id': r['term_id'], 'mode': r['mode'], 'count': r['n']} for r in unsaved]
+            return Response({'lists': [{'id': r['saved_list_id'], 'name': r['saved_list__name'], 'count': r['n']} for r in rows], 'unsaved': payload_unsaved})
         term, mode, saved, error = self._scope(request.query_params)
         if error:
             return Response({'error': error}, status=status.HTTP_400_BAD_REQUEST)
@@ -502,13 +539,19 @@ class DropoutExtractFollowUpView(APIView):
                         if value not in staff_ids:
                             return Response({'error': 'کارمند انتخاب‌شده معتبر نیست'}, status=status.HTTP_400_BAD_REQUEST)
                         item.assigned_to_id = value
-                if 'contacted' in row:
-                    contacted = bool(row.get('contacted'))
-                    if contacted and not item.contacted:
+                if 'contacted' in row or 'no_answer' in row:
+                    if 'contacted' in row:
+                        item.contacted = bool(row.get('contacted'))
+                        if item.contacted:
+                            item.no_answer = False
+                    if 'no_answer' in row:
+                        item.no_answer = bool(row.get('no_answer'))
+                        if item.no_answer:
+                            item.contacted = False
+                    if item.contacted or item.no_answer:
                         item.contacted_at = timezone.now()
-                    if not contacted:
+                    else:
                         item.contacted_at = None
-                    item.contacted = contacted
                 if 'not_coming' in row:
                     item.not_coming = bool(row.get('not_coming'))
                 if 'note' in row:

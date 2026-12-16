@@ -339,6 +339,7 @@ class UnregisteredStudent(models.Model):
     first_name = models.CharField(max_length=150)
     last_name = models.CharField(max_length=150)
     class_level = models.CharField(max_length=50)
+    suggested_level = models.CharField(max_length=50, blank=True, default='', help_text='سطح پیشنهادیِ دستی برای ثبت‌نام این فرد؛ اگر پر باشد پیشنهاد کلاس بر اساس آن انجام می‌شود')
     national_code = models.CharField(max_length=20, blank=True)
     phone = models.CharField(max_length=20, blank=True)
     row_description = models.TextField(blank=True, default='', help_text='توضیح قابل ویرایش برای نمایش در ردیف پیگیری')

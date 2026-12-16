@@ -52,6 +52,15 @@ class NewLeadSerializer(serializers.ModelSerializer):
     level_test = serializers.SerializerMethodField()
     assigned_to_name = serializers.SerializerMethodField()
     registered_class = serializers.SerializerMethodField()
+    suitable_classes = serializers.SerializerMethodField()
+
+    def get_suitable_classes(self, obj):
+        """کلاس‌های مناسبِ فرد در انتظار (هم‌سطح، هم‌جنسیت/مختلط، دارای جا) — از استخر پیش‌محاسبه‌شدهٔ ویوی لیست."""
+        pool = self.context.get('class_match_pool')
+        if pool is None:
+            return []
+        from .class_match import matches_for_lead
+        return matches_for_lead(obj, pool)
 
     def get_registered_class(self, obj):
         """کلاس مقصدِ ثبت‌نام قطعی (فقط برای «ثبت‌نام شد»ها؛ از نگاشت پیش‌محاسبه‌شدهٔ ویوی لیست)."""
@@ -115,7 +124,7 @@ class NewLeadSerializer(serializers.ModelSerializer):
             'followup1_at', 'followup1_at_jalali', 'followup1_by_name',
             'followup2_at', 'followup2_at_jalali', 'followup2_by_name',
             'registered_at', 'registered_at_jalali', 'cancelled_at', 'cancelled_at_jalali', 'no_response',
-            'deposit_amount', 'deposit_paid_at', 'deposit_paid_at_jalali', 'registered_class',
+            'deposit_amount', 'deposit_paid_at', 'deposit_paid_at_jalali', 'registered_class', 'suitable_classes',
             'description', 'followups',
             'needs_level_test', 'needs_level_test_marked_at', 'needs_level_test_marked_at_jalali',
             'created_at', 'created_at_jalali', 'updated_at', 'level_test',
@@ -664,7 +673,7 @@ class UnregisteredStudentSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'first_name', 'last_name', 'class_level', 'national_code', 'phone', 'tuition_price', 'current_tuition', 'row_description',
             'status', 'status_display', 'followup_category', 'not_coming', 'contacted', 'registered_at', 'registered_at_jalali',
-            'followup_count', 'last_followup_at_jalali', 'latest_level', 'followups', 'respondent', 'respondent',
+            'followup_count', 'last_followup_at_jalali', 'latest_level', 'suggested_level', 'followups', 'respondent', 'respondent',
             'submitted_by_name', 'term', 'term_title', 'claims_registered', 'claim_reviewed',
             'is_dropout', 'dropout_from_term', 'dropout_from_term_title',
             'is_misplaced', 'misplaced_from_slot', 'misplaced_class_number', 'attendance_transfer', 'relocation_note',

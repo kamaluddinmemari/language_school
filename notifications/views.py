@@ -317,6 +317,14 @@ class DailyTaskListCreateView(APIView):
 
     def get(self, request):
         today = timezone.localdate()
+        try:  # هشدار خودکار: افراد لیست انتظار که کلاس مناسب دارند (حداکثر هر ۵ دقیقه یک‌بار محاسبه می‌شود)
+            from django.core.cache import cache
+            if cache.add('leadmatch:last_sync', 1, 300):
+                from leads.class_match import sync_class_match_task
+                sync_class_match_task(today)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception('lead class-match task sync failed')
         archive_cutoff = timezone.now() - timedelta(days=5)
         archived_ids = DailyTask.objects.filter(is_information=False).annotate(last_completion=models.Max('completions__completed_at')).filter(last_completion__lte=archive_cutoff).values('pk')
         # کارِ دارای ددلاینِ گذشته تا وقتی هیچ‌کس انجامش نداده در فهرست می‌ماند (شمارندهٔ تأخیر قرمز)؛ فقط ۳۰ روز اخیر تا کارهای قدیمی فهرست را شلوغ نکنند

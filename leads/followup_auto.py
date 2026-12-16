@@ -1,0 +1,190 @@
+"""
+پیگیری موارد توسط کارمندان:
+  • شمارندهٔ «پیگیری‌های فعال» (موعد رسیده، تمام‌نشده، بدون وقفه) برای دکمهٔ صفحهٔ اصلی.
+  • تخصیص خودکار: وقتی موعد یک پیگیری رسید و هیچ کارمندی به آن ارجاع داده نشده، به‌طور مساوی بین مژده مرتضوی و
+    زهرا موسوی تقسیم می‌شود، پیام «ارجاع جدید» برای هر کدام ساخته می‌شود و یک هشدار در «کارهای امروز» صفحهٔ اصلی می‌آید.
+"""
+import copy
+import logging
+from datetime import timedelta
+
+from django.core.cache import cache
+from django.db import transaction
+from django.utils import timezone
+
+log = logging.getLogger(__name__)
+
+AUTO_EMPLOYEES = (('مژده', 'مرتضوی'), ('زهرا', 'موسوی'))
+AUTO_KEY_PREFIX = 'followup-autoassign:'
+RULE_COPY_FIELDS = (
+    'enabled', 'alert_enabled', 'alert_days_before', 'alert_title', 'alert_body', 'alert_is_starred', 'alert_is_information',
+    'alert_show_body_with_title', 'mode', 'deadline_date', 'deadline_time', 'deadline_end_date', 'deadline_end_time',
+    'deadline_week', 'deadline_end_week', 'deadline_session_number', 'deadline_end_session_number', 'reference_slot',
+)
+
+
+def _norm(text):
+    return str(text or '').replace('ي', 'ی').replace('ك', 'ک').replace('‌', ' ').strip()
+
+
+def find_auto_employees():
+    from accounts.models import User
+    staff = list(User.objects.filter(role__in=('admin', 'office', 'employee', 'evaluator'), is_active=True))
+    found = []
+    for first, last in AUTO_EMPLOYEES:
+        match = next((u for u in staff if _norm(first) in _norm(u.first_name) and _norm(last) in _norm(u.last_name)), None) \
+            or next((u for u in staff if _norm(first) in _norm(u.get_full_name()) and _norm(last) in _norm(u.get_full_name())), None)
+        if match and match not in found:
+            found.append(match)
+    return found
+
+
+def _candidates():
+    """همهٔ قاعده‌های فعال‌شدنی (صریح + پیش‌نمایش ترم‌های بعدِ قاعدهٔ دوره‌ای)."""
+    from class_management.models import Term
+    from .models import EmployeeFollowupDeadlineRule as Rule
+    rules = list(Rule.objects.filter(enabled=True).select_related('term', 'reference_slot').prefetch_related('assigned_employees'))
+    explicit = {(r.term_id, r.followup_type) for r in rules if not r.is_recurring}
+    out = list(rules)
+    for rule in rules:
+        if not rule.is_recurring:
+            continue
+        for future in Term.objects.filter(start_date__gt=rule.term.start_date).order_by('start_date', 'id')[:12]:
+            if (future.pk, rule.followup_type) in explicit:
+                continue
+            preview = copy.copy(rule)
+            preview.pk = None
+            preview.term = future
+            preview.term_id = future.pk
+            if preview.mode == preview.Mode.TERM_SESSION:
+                preview.reference_slot = future.class_slots.order_by('id').first()
+            out.append(preview)
+    return out
+
+
+def active_followups(now=None):
+    """[(rule, due, end_due)] — موعد رسیده، هنوز نگذشته، وقفه‌نشده و «تمام‌نشده»."""
+    from .models import EmployeeFollowupPause, EmployeeFollowupRound
+    now = now or timezone.now()
+    paused = set(EmployeeFollowupPause.objects.values_list('term_id', 'followup_type'))
+    done = set(EmployeeFollowupRound.objects.filter(closed_at__isnull=True, employee__isnull=True).values_list('term_id', 'followup_type'))
+    result = []
+    for rule in _candidates():
+        key = (rule.term_id, rule.followup_type)
+        if key in paused or key in done:
+            continue
+        due = rule.resolved_deadline_at()
+        if not due:
+            continue
+        end_due = rule.resolved_deadline_end_at() or due
+        if due <= now <= end_due:
+            result.append((rule, due, end_due))
+    return result
+
+
+def active_count_for(user):
+    items = active_followups()
+    if getattr(user, 'role', '') == 'admin':
+        return items
+    mine = []
+    for rule, due, end_due in items:
+        ids = list(rule.assigned_employees.values_list('id', flat=True)) if rule.pk else []
+        if not ids or user.id in ids:
+            mine.append((rule, due, end_due))
+    return mine
+
+
+def _materialize(rule):
+    """قاعدهٔ پیش‌نمایشِ ترم آینده را به رکورد صریحِ همان ترم تبدیل می‌کند (تا ارجاع روی همان ترم بنشیند)."""
+    if rule.pk and not rule.is_recurring:
+        return rule
+    from .models import EmployeeFollowupDeadlineRule as Rule
+    existing = Rule.objects.filter(term_id=rule.term_id, followup_type=rule.followup_type, is_recurring=False).first()
+    if existing:
+        return existing
+    data = {f: getattr(rule, f) for f in RULE_COPY_FIELDS}
+    return Rule.objects.create(term_id=rule.term_id, followup_type=rule.followup_type, is_recurring=False, **data)
+
+
+def _split_rows(qs, employees):
+    """ردیف‌های بدون پیگیر را به‌صورت یک‌درمیان (مساوی) بین کارمندان تقسیم می‌کند؛ {employee_id: count}."""
+    counts = {u.id: 0 for u in employees}
+    for index, pk in enumerate(qs.values_list('pk', flat=True).order_by('pk')):
+        target = employees[index % len(employees)]
+        type(qs.model).objects.filter(pk=pk, assigned_to__isnull=True).update(assigned_to=target)
+        counts[target.id] += 1
+    return counts
+
+
+def _unassigned_rows(followup_type, term_id):
+    from .models import NewLead, UnregisteredStudent, Debtor
+    if followup_type == 'waiting-list':
+        return NewLead.objects.filter(assigned_to__isnull=True, status=NewLead.Status.PENDING)
+    if followup_type == 'unregistered':
+        return UnregisteredStudent.objects.filter(term_id=term_id, assigned_to__isnull=True).exclude(status=UnregisteredStudent.Status.REGISTERED)
+    if followup_type == 'debtors':
+        return Debtor.objects.filter(term_id=term_id, assigned_to__isnull=True, status=Debtor.Status.PENDING)
+    return None  # بقیهٔ عنوان‌ها ارجاع ردیفی را از صفحهٔ خودشان انجام می‌دهند
+
+
+def auto_assign_due_followups():
+    """برای هر پیگیریِ فعالِ بدون ارجاع: انتساب خودکار + پیام + هشدار. برمی‌گرداند: فهرست ساخته‌شده‌ها."""
+    from notifications.models import DailyTask
+    from notifications.followup_tasks import NOTICE_KEY
+    from .models import EmployeeFollowupDeadlineRule as Rule
+    created = []
+    employees = find_auto_employees()
+    if not employees:
+        log.warning('auto followup assignment: employees %s not found', AUTO_EMPLOYEES)
+        return created
+    labels = dict(Rule.FollowupType.choices)
+    today = timezone.localdate()
+    for rule, _due, end_due in active_followups():
+        ftype = rule.followup_type
+        label = labels.get(ftype, ftype)
+        auto_key = f'{AUTO_KEY_PREFIX}{rule.term_id}:{ftype}'[:80]
+        if DailyTask.objects.filter(source_key=auto_key).exists():
+            continue  # قبلاً برای همین ترم/عنوان تخصیص خودکار ساخته شده (حتی اگر بعداً ویرایش شده باشد)
+        if rule.pk and rule.assigned_employees.exists():
+            continue
+        rows = _unassigned_rows(ftype, rule.term_id)
+        from .views import _followup_querysets
+        already = _followup_querysets(rule.term_id).get(ftype)
+        if ftype == 'waiting-list':  # فقط افراد هنوز در انتظار؛ ارجاع‌های قدیمیِ ثبت‌نام‌شده‌ها مانع نیست
+            from .models import NewLead
+            already = (NewLead.objects.filter(assigned_to__isnull=False, status=NewLead.Status.PENDING),)
+        if already is not None and already[0].exists():
+            continue  # ردیفی از قبل به کسی ارجاع داده شده؛ تخصیص دستی انجام شده است
+        with transaction.atomic():
+            real = _materialize(rule)
+            real.assigned_employees.set(employees)
+            counts = _split_rows(rows, employees) if rows is not None else {}
+            names = ' و '.join(u.get_full_name().strip() or u.username for u in employees)
+            for user in employees:
+                n = counts.get(user.id, 0)
+                body = (f'{n} مورد جدید' if n else 'پیگیری جدید') + f' در بخش «{label}» به شما ارجاع شد. از بخش «پیگیری موارد توسط کارمندان» پیگیری کنید.'
+                task = DailyTask.objects.create(
+                    title=f'ارجاع جدید: {label}'[:180], body=body, link_label='اینجا', link_url='/employee-followups',
+                    start_date=today, end_date=today + timedelta(days=2), show_body_with_title=True,
+                    is_information=True, is_active=True, is_starred=True, source_key=f'{NOTICE_KEY}:{label}'[:80],
+                )
+                task.assigned_to.set([user])
+            split = '، '.join(f"{(u.get_full_name().strip() or u.username)}: {counts.get(u.id, 0)}" for u in employees) if counts else 'بدون ردیف قابل‌تقسیم'
+            warning = DailyTask.objects.create(
+                title=f'تخصیص خودکار پیگیری «{label}» ساخته شد'[:180],
+                body=(f'چون موعد پیگیری «{label}» رسید و ارجاعی ثبت نشده بود، به‌طور خودکار و مساوی بین {names} تقسیم شد ({split}) و پیام ارجاع برای هر دو ساخته شد.\n'
+                      'اگر می‌خواهید تغییرش دهید، از بخش «پیگیری موارد توسط کارمندان» ویرایش کنید.'),
+                link_label='ویرایش تخصیص', link_url='/employee-followups', start_date=today, end_date=max(today, timezone.localtime(end_due).date()),
+                show_body_with_title=True, is_information=True, is_active=True, is_starred=True, source_key=auto_key,
+            )
+        created.append({'term_id': rule.term_id, 'followup_type': ftype, 'label': label, 'split': counts})
+    return created
+
+
+def throttled_auto_assign(seconds=300):
+    try:
+        if cache.add('followup-auto-assign', 1, seconds):
+            return auto_assign_due_followups()
+    except Exception:
+        log.exception('auto assign due followups failed')
+    return []

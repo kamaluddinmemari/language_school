@@ -134,7 +134,7 @@ class MobileStaffContractUploadView(APIView):
 
 
 class MobileSettlementUploadView(APIView):
-    """آپلود نسخهٔ امضاشدهٔ تسویه با شمارهٔ قرارداد؛ آخرین تسویهٔ متناظر هدف قرار می‌گیرد."""
+    """آپلود نسخهٔ امضاشدهٔ تسویه با شمارهٔ قرارداد (و اگر قرارداد نداشت، با شمارهٔ تسویه)؛ آخرین تسویهٔ متناظر هدف قرار می‌گیرد."""
     permission_classes = [IsAuthenticated]
     parser_classes = [MultiPartParser, FormParser]
 
@@ -151,7 +151,10 @@ class MobileSettlementUploadView(APIView):
         ).order_by('-created_at', '-id')
         record = query.first()
         if not record:
-            return _error('تسویه‌ای با این شمارهٔ قرارداد در بایگانی پیدا نشد؛ ابتدا فرم تسویه را در پنل ثبت کنید', status.HTTP_404_NOT_FOUND)
+            # فرد قرارداد ثبت‌شده ندارد: همان عدد به‌عنوان «شمارهٔ تسویه» جست‌وجو می‌شود
+            record = SettlementRecord.objects.filter(kind=kind, number=number).order_by('-created_at', '-id').first()
+        if not record:
+            return _error('تسویه‌ای با این شمارهٔ قرارداد یا شمارهٔ تسویه در بایگانی پیدا نشد؛ ابتدا فرم تسویه را در پنل ثبت کنید', status.HTTP_404_NOT_FOUND)
         if request.user.role == 'employee' and (kind != 'employee' or not _owns_record(request.user, record)):
             return _error('کارمند فقط می‌تواند تسویهٔ ثبت‌شدهٔ خودش را بارگذاری کند', status.HTTP_403_FORBIDDEN)
         prepared, error = _prepare_upload(request, record.number)

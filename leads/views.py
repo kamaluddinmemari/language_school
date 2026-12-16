@@ -207,7 +207,20 @@ class NewLeadListView(generics.ListCreateAPIView):
         context['level_test_by_national'] = by_national
         context['level_test_by_phone'] = by_phone
         if self.request.method == 'GET':
+            try:
+                from .services import auto_register_waiting_leads
+                auto_register_waiting_leads()  # ثبت‌نام‌شده‌ها (از هر راهی) خودکار از لیست انتظار خارج می‌شوند
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception('auto register waiting leads failed')
             context['registered_class_map'] = _registered_class_map(self.get_queryset().filter(status=NewLead.Status.REGISTERED))
+            try:
+                from .class_match import build_slot_pool, sync_class_match_task
+                context['class_match_pool'] = build_slot_pool()
+                sync_class_match_task()  # هر بار که لیست باز می‌شود، «کار امروز» هم به‌روز می‌شود
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception('class match failed')
         return context
 
     def create(self, request, *args, **kwargs):
@@ -634,7 +647,7 @@ class UnregisteredStudentRegisterOptionsView(APIView):
         term_id = getattr(term, 'pk', None)
         student = _resolve_unregistered_student(item, create=False)
         gray_slot_ids = [row.class_slot_id for row in gray_enrollments(student, term_id)] if (student and term_id) else []
-        level, classes = _register_class_options(term_id, student, item.class_level, gray_slot_ids, item.gender)
+        level, classes = _register_class_options(term_id, student, (getattr(item, 'suggested_level', '') or item.class_level), gray_slot_ids, item.gender)
         return Response({
             'id': item.id, 'student_id': getattr(student, 'id', None),
             'student_name': f'{item.first_name} {item.last_name}', 'level': level,
@@ -2316,8 +2329,8 @@ def _six_type_stats(term_id, who):
     dropout_open = dropout.exclude(not_coming=True).exclude(national_code__in=registered_codes)
     stats['consecutive-dropouts'] = (
         dropout.count(),
-        dropout.filter(Q(contacted=True) | _note_no_answer_q('note')).distinct().count(),
-        dropout_open.filter(_note_no_answer_q('note')).count(),
+        dropout.filter(Q(contacted=True) | Q(no_answer=True) | _note_no_answer_q('note')).distinct().count(),
+        dropout_open.filter(Q(no_answer=True) | _note_no_answer_q('note')).count(),
     )
 
     # ردیف‌های نظرسنجی تک‌تک ارجاع می‌شوند. فهرست‌های قدیمی/واردشده ممکن است ترم فهرست با ترم کلاس
@@ -2409,7 +2422,7 @@ def _followup_querysets(term_id, employee_id=None):
         'waiting-list': (waiting, waiting.filter(Q(followup1_at__isnull=False) | Q(followup2_at__isnull=False) | Q(no_response=True))),
         'unregistered': (unregistered, unregistered.filter(followups__isnull=False).distinct()),
         'debtors': (debtors, debtors.filter(followups__isnull=False).distinct()),
-        'consecutive-dropouts': (dropout, dropout.filter(Q(contacted=True) | Q(note__icontains='جواب نداد') | Q(note__icontains='پاسخگو نبود') | Q(note__icontains='جوابگو نبود')).distinct()),
+        'consecutive-dropouts': (dropout, dropout.filter(Q(contacted=True) | Q(no_answer=True) | Q(note__icontains='جواب نداد') | Q(note__icontains='پاسخگو نبود') | Q(note__icontains='جوابگو نبود')).distinct()),
         'class-survey': (survey, survey.filter(Q(completed=True) | Q(call_status='no_answer'))),
         'missed-exam': (missed, missed.filter(Q(completed=True) | Q(no_answer=True))),
     }
@@ -2602,6 +2615,21 @@ class EmployeeFollowupTermListView(APIView):
             followup_main = next_term
         else:
             followup_main = ordered.filter(start_date__lte=today).order_by('-start_date', '-id').first() or ordered.first()
+            # از تاریخ جلسهٔ ۱۵ ترم جاری (آخرین کلاس‌های ترم) به بعد، ترم پیش‌فرض ترم آینده می‌شود
+            try:
+                if followup_main and followup_main.start_date <= today:
+                    from class_management.attendance import session_dates_for_slot, DEFAULT_SESSION_COUNT
+                    from class_management.models import ClassSlot
+                    last15 = None
+                    for slot in ClassSlot.objects.filter(term=followup_main).select_related('term'):
+                        dates = session_dates_for_slot(slot, DEFAULT_SESSION_COUNT)
+                        if len(dates) >= DEFAULT_SESSION_COUNT and (last15 is None or dates[DEFAULT_SESSION_COUNT - 1] > last15):
+                            last15 = dates[DEFAULT_SESSION_COUNT - 1]
+                    following = ordered.filter(start_date__gt=followup_main.start_date).first()
+                    if last15 and today >= last15 and following:
+                        followup_main = following
+            except Exception:
+                pass
         return Response([
             {
                 'id': term.id, 'year': term.year, 'term_number': term.term_number,
@@ -2790,3 +2818,18 @@ class WaitingTransferView(APIView):
 
 # نام دیگری که core/urls.py شما به آن اشاره می‌کند (همان انتقال گروهی منتظر ثبت‌نام)
 SelectedWaitingTransferView = WaitingTransferView
+
+
+class EmployeeFollowupActiveView(APIView):
+    """GET: تعداد پیگیری‌های فعال (برای شمارندهٔ دکمهٔ صفحهٔ اصلی). هم‌زمان تخصیص خودکارِ موعدرسیده‌های بدون ارجاع را اجرا می‌کند."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from .followup_auto import active_count_for, throttled_auto_assign
+        if request.user.role not in ('admin', 'office', 'employee', 'evaluator'):
+            return Response({'count': 0, 'items': []})
+        created = throttled_auto_assign()
+        labels = dict(__import__('leads.models', fromlist=['EmployeeFollowupDeadlineRule']).EmployeeFollowupDeadlineRule.FollowupType.choices)
+        items = [{'term_id': rule.term_id, 'term_title': rule.term.title, 'followup_type': rule.followup_type, 'title': labels.get(rule.followup_type, rule.followup_type)}
+                 for rule, _d, _e in active_count_for(request.user)]
+        return Response({'count': len(items), 'items': items, 'auto_assigned': len(created)})
