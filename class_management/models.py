@@ -374,6 +374,7 @@ class ClassSlot(models.Model):
     teacher_confirmed = models.BooleanField(default=False, help_text='استاد این کلاس برای این ترم قطعی تأیید شده است')
     previous_teacher_name = models.CharField(max_length=150, blank=True, help_text='نام استاد کلاس متناظر در ترم قبل برای نمایش راهنما')
     carried_from_slot = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='next_term_copies', help_text='کلاس مبدأ هنگام انتقال به ترم بعد')
+    merged_into = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='merged_sources', help_text='کلاس ادغام‌شده در مقصد؛ برای حفظ سوابق از فهرست فعال کنار گذاشته می‌شود')
     carry_students_from_source = models.BooleanField(default=True, help_text='آیا زبان‌آموزان کلاس مبدأ به این کلاس منتقل شوند')
 
     assigned_level = models.CharField(max_length=50, blank=True)
@@ -387,9 +388,28 @@ class ClassSlot(models.Model):
             models.UniqueConstraint(
                 fields=['number', 'day_type', 'time_slot', 'term', 'is_online'],
                 name='unique_class_number_per_day_time_term_mode',
+                condition=models.Q(merged_into__isnull=True),
                 violation_error_message='این شماره کلاس دقیقاً در همین روز، ساعت، ترم و حالت (آنلاین/حضوری) از قبل وجود دارد',
             )
         ]
+
+    def save(self, *args, **kwargs):
+        new_teacher = ' '.join(str(self.teacher_name or '').split()).casefold()
+        if self._state.adding:
+            previous_teacher = ' '.join(str(self.previous_teacher_name or '').split()).casefold()
+            if new_teacher:
+                self.teacher_confirmed = not self.carried_from_slot_id or new_teacher != previous_teacher
+            else:
+                self.teacher_confirmed = False
+        else:
+            old_teacher = type(self).objects.filter(pk=self.pk).values_list('teacher_name', flat=True).first()
+            old_teacher = ' '.join(str(old_teacher or '').split()).casefold()
+            if new_teacher != old_teacher:
+                self.teacher_confirmed = bool(new_teacher)
+                update_fields = kwargs.get('update_fields')
+                if update_fields is not None and 'teacher_confirmed' not in update_fields:
+                    kwargs['update_fields'] = set(update_fields) | {'teacher_confirmed'}
+        return super().save(*args, **kwargs)
 
     @property
     def day_type_display(self):

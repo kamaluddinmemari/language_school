@@ -164,8 +164,18 @@ class AutoPlaceRoomsView(APIView):
             first_floor_max = int(data.get('first_floor_max') or 3)
         except (TypeError, ValueError):
             first_floor_max = 3
-        # حالت تخصیص: largest = اول اتاق‌های پرصندلی؛ unit = پر کردن واحد به واحد (اتاق‌های یک مجموعه اول پر می‌شود)
-        placement_mode = 'unit' if str(data.get('placement_mode') or '') == 'unit' else 'largest'
+        # حالت تخصیص: largest = اول اتاق‌های پرصندلی؛ unit = پر کردن واحد به واحد؛ previous_term = اولویت محل ترم قبل
+        placement_mode = str(data.get('placement_mode') or '')
+        if placement_mode not in ('unit', 'previous_term'):
+            placement_mode = 'largest'
+        previous_room_by_class = {}
+        raw_previous_rooms = data.get('preferred_room_by_class') or {}
+        if placement_mode == 'previous_term' and isinstance(raw_previous_rooms, dict):
+            for class_id, room_number in raw_previous_rooms.items():
+                try:
+                    previous_room_by_class[int(class_id)] = int(room_number)
+                except (TypeError, ValueError):
+                    continue
         units = []
         raw_units = data.get('units') or []
         if isinstance(raw_units, list):
@@ -210,7 +220,7 @@ class AutoPlaceRoomsView(APIView):
         if not rooms:
             return Response({'error': 'هیچ اتاق فعالی تعریف نشده؛ ابتدا «تنظیم تعداد صندلی» را انجام دهید'}, status=status.HTTP_400_BAD_REQUEST)
 
-        qs = ClassSlot.objects.filter(term_id=term_id, day_type__in=day_types)
+        qs = ClassSlot.objects.filter(term_id=term_id, day_type__in=day_types, merged_into__isnull=True)
         if time_slots:
             qs = qs.filter(time_slot__in=time_slots)
         if data.get('is_online') is not None:
@@ -223,10 +233,12 @@ class AutoPlaceRoomsView(APIView):
         for slot in slots:
             groups[(slot.day_type, slot.time_slot, slot.is_online)].append(slot)
 
+        # Source classes remain for historical records after a merge, but are no longer active classes.
+        merged_slot_ids = list(ClassSlot.objects.filter(term_id=term_id, merged_into__isnull=False).values_list('pk', flat=True))
         report_groups, summary = [], {'classes': 0, 'moved': 0, 'unchanged': 0, 'overflow': 0, 'unplaced': 0}
         plans = []
         for (day_type, time_slot, is_online), members in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1])):
-            member_ids = [m.pk for m in members]
+            member_ids = [m.pk for m in members] + merged_slot_ids
             demand = {m.pk: _demand(m) for m in members}
             def room_rule(slot):
                 return teacher_rooms.get(str(slot.teacher_name or '').strip().lower())
@@ -263,7 +275,25 @@ class AutoPlaceRoomsView(APIView):
                         continue
                     candidates.append(room)
                 fitting = [r for r in candidates if r['seats'] >= need]
-                if fitting:
+                preferred_number = previous_room_by_class.get(slot.pk) if placement_mode == 'previous_term' else None
+                preferred_fit = next((r for r in fitting if r['number'] == preferred_number), None)
+                if placement_mode == 'previous_term' and preferred_number is None:
+                    notes.setdefault(slot.pk, []).append('کلاس متناظر در ترم قبل پیدا نشد؛ محل بر اساس ظرفیت تخصیص یافت')
+                elif placement_mode == 'previous_term' and preferred_fit is None:
+                    if preferred_number in used:
+                        reason = 'محل ترم قبل در همین ساعت به کلاس دیگری تخصیص یافت'
+                    elif preferred_number not in {r['number'] for r in rooms}:
+                        reason = 'محل ترم قبل غیرفعال یا خارج از فهرست اتاق‌های فعال است'
+                    elif not any(r['number'] == preferred_number for r in candidates):
+                        reason = 'محل ترم قبل به‌دلیل تداخل برنامه یا محدودیت استاد/طبقه قابل استفاده نیست'
+                    else:
+                        preferred_room = next(r for r in candidates if r['number'] == preferred_number)
+                        reason = f'ظرفیت محل ترم قبل ({preferred_room["seats"]} صندلی) برای {need} نفر کافی نیست'
+                    notes.setdefault(slot.pk, []).append(f'{reason}؛ محل جایگزین انتخاب شد')
+                if preferred_fit is not None:
+                    room = preferred_fit
+                    assignment[slot.pk] = (room['number'], room['seats'], 'fit')
+                elif fitting:
                     # بین گزینه‌های مناسب، اول اتاق با صندلی بیشتر (قیدهای طبقهٔ استاد پیش‌تر در فهرست گزینه‌ها اعمال شده‌اند)
                     if placement_mode == 'unit':
                         # واحدی که قبلاً در همین ساعت شروع به پر شدن کرده، اول؛ بعد کمترین شمارهٔ واحد؛ در واحد، اتاق با صندلی بیشتر
@@ -278,7 +308,8 @@ class AutoPlaceRoomsView(APIView):
                         room = max(fitting, key=lambda r: (r['seats'], -r['number']))
                     assignment[slot.pk] = (room['number'], room['seats'], 'fit')
                 elif candidates:
-                    room = max(candidates, key=lambda r: (r['seats'], -r['number']))
+                    preferred_candidate = next((r for r in candidates if r['number'] == preferred_number), None)
+                    room = preferred_candidate or max(candidates, key=lambda r: (r['seats'], -r['number']))
                     assignment[slot.pk] = (room['number'], room['seats'], 'overflow')
                 else:
                     if floor_rule(slot):
@@ -302,7 +333,7 @@ class AutoPlaceRoomsView(APIView):
                 return not room_conflict(slot.term_id, is_online, day_type, slot.schedule_days, time_slot, number, member_ids)
 
             placed = [m for m in members if assignment[m.pk][0] is not None]
-            for _round in range(len(placed) * len(placed) + 1):
+            for _round in range(0 if placement_mode == 'previous_term' else len(placed) * len(placed) + 1):
                 swapped = False
                 for big in placed:
                     for small in placed:
@@ -357,7 +388,7 @@ class AutoPlaceRoomsView(APIView):
             plans.append(([(slot, assignment[slot.pk][0]) for slot in members]))
 
         planned_room = {slot.pk: new for plan in plans for slot, new in plan if new is not None}
-        all_slots = list(ClassSlot.objects.filter(term_id=term_id))
+        all_slots = list(ClassSlot.objects.filter(term_id=term_id, merged_into__isnull=True))
         people_all = {c.pk: _demand(c) for c in all_slots}
         _chair_suggestions(all_slots, people_all, rooms, planned_room, report_groups, first_floor_max)
         summary['shortage_total'] = 0

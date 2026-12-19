@@ -9,7 +9,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from accounts.menu_permissions import can_view_menu
+from accounts.menu_permissions import can_edit_menu, can_view_menu
 from accounts.models import User
 from .models import ClassSlot, ClassSlotEnrollment, ClassSurveyQuestion, ClassSurveyResponse, Term
 from .survey import _is_explicitly_negative_feedback
@@ -195,7 +195,7 @@ class TeacherRatingView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        if not can_view_menu(request.user, 'teachers'):
+        if not (can_view_menu(request.user, 'teachers') or can_view_menu(request.user, 'class-management') or can_edit_menu(request.user, 'class-management')):
             return Response({'error': 'دسترسی ندارید'}, status=403)
         term, _, _ = TeacherDropoutRankingView._pick_terms(None)
         results, previous, note, unmatched = compute_ratings(term, _teacher_names())

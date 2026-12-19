@@ -27,6 +27,8 @@ class BookSerializer(serializers.ModelSerializer):
     cost_of_goods_sold = serializers.ReadOnlyField()
     total_profit = serializers.ReadOnlyField()
     updated_at_jalali = serializers.ReadOnlyField()
+    stock_remaining_percent = serializers.SerializerMethodField()
+    stock_remaining_basis = serializers.SerializerMethodField()
 
     class Meta:
         model = Book
@@ -39,6 +41,7 @@ class BookSerializer(serializers.ModelSerializer):
             'unit_price', 'purchase_price', 'stock_value',
             'total_sales_quantity', 'total_sales_revenue',
             'total_stock_added', 'total_units_acquired', 'total_cost', 'cost_of_goods_sold', 'total_profit',
+            'stock_remaining_percent', 'stock_remaining_basis',
             'created_at', 'updated_at', 'updated_at_jalali',
         ]
         read_only_fields = ['created_at', 'updated_at']
@@ -92,6 +95,33 @@ class BookSerializer(serializers.ModelSerializer):
 
     def get_predicted_need(self, obj):
         return self.get_order_needed(obj)
+
+    def _stock_remaining_basis(self, obj):
+        """Stock level when the latest replenishment happened (or original stock if none)."""
+        additions = list(obj.stock_additions.all())
+        sales = list(obj.sales.all())
+        current_stock = max(0, int(obj.current_stock or 0))
+        if not additions:
+            # For legacy books without replenishment rows, reconstruct the initial level
+            # from the initial count plus all recorded deductions.
+            return max(current_stock, int(obj.initial_stock or 0), current_stock + sum(int(s.quantity or 0) for s in sales))
+        latest_addition = max(additions, key=lambda addition: (addition.added_at, addition.pk or 0))
+        deductions_since_addition = sum(
+            int(sale.quantity or 0)
+            for sale in sales
+            if sale.sold_at and sale.sold_at >= latest_addition.added_at
+        )
+        return current_stock + deductions_since_addition
+
+    def get_stock_remaining_basis(self, obj):
+        return self._stock_remaining_basis(obj)
+
+    def get_stock_remaining_percent(self, obj):
+        basis = self._stock_remaining_basis(obj)
+        if basis <= 0:
+            return 0
+        remaining = max(0, min(int(obj.current_stock or 0), basis))
+        return round(remaining * 100 / basis)
 
     def get_forecast_auto(self, obj):
         return self._fc(obj)[1]

@@ -3,6 +3,7 @@ from .dropout_extract import DropoutExtractParseView, DropoutExtractComputeView,
 from .carryover_confirm import DropoutExtractCarryoverConfirmView
 from .preregistration_compare import TermPreRegistrationComparisonView
 from .teacher_status import ConfirmSlotTeacherView
+from .class_merge import ClassMergePreviewView, ClassMergeExecuteView
 from .weak_students import (
     WeakStudentListView, WeakStudentSearchView, WeakStudentDetailView, WeakStudentRemoveView,
     WeakStudentResultView, WeakStudentPlanView, WeakStudentSettingView,
@@ -45,6 +46,8 @@ from .survey import (
 
 urlpatterns = [
     path('class-management/missed-exams/', MissedExamFollowupView.as_view(), name='missed_exam_followups'),
+    path('class-management/slots/merge/preview/', ClassMergePreviewView.as_view(), name='class_slot_merge_preview'),
+    path('class-management/slots/merge/', ClassMergeExecuteView.as_view(), name='class_slot_merge'),
     path('class-management/slots/', ClassSlotListView.as_view(), name='class_slot_list'),
     path('class-management/slots/<int:pk>/', ClassSlotDetailView.as_view(), name='class_slot_detail'),
     path('class-management/slots/<int:pk>/confirm-teacher/', ConfirmSlotTeacherView.as_view(), name='class_slot_confirm_teacher'),

@@ -166,7 +166,7 @@ class ClassSlotListView(generics.ListCreateAPIView):
     def get_queryset(self):
         if not can_edit_menu(self.request.user, 'class-management'):
             return ClassSlot.objects.none()
-        qs = ClassSlot.objects.all()
+        qs = ClassSlot.objects.filter(merged_into__isnull=True)
         term_id = self.request.query_params.get('term')
         if term_id in ('legacy', 'unassigned', 'null'):
             qs = qs.filter(term__isnull=True)
@@ -680,7 +680,7 @@ def thu_odd_room_conflict(term_id, is_online, day_type, time_slot, number, exclu
     kind = _thu_odd_kind(day_type, time_slot)
     if not kind:
         return None
-    qs = ClassSlot.objects.filter(term_id=term_id, is_online=bool(is_online), number=number).exclude(pk__in=list(exclude_ids))
+    qs = ClassSlot.objects.filter(term_id=term_id, is_online=bool(is_online), number=number, merged_into__isnull=True).exclude(pk__in=list(exclude_ids))
     if kind == 'thu':
         return qs.filter(day_type='odd', time_slot='15:45-17:15').first()
     return qs.filter(day_type='thursday_evening').first()
@@ -728,7 +728,7 @@ def _time_ranges_overlap(a, b):
 def exact_room_duplicate(term_id, is_online, day_type, time_slot, number, exclude_ids=()):
     """همان محل (شماره/روز/ساعت/ترم/حالت) که قبلاً برای کلاس دیگری ثبت شده."""
     return ClassSlot.objects.filter(
-        term_id=term_id, is_online=bool(is_online), number=number, day_type=day_type, time_slot=time_slot or '',
+        term_id=term_id, is_online=bool(is_online), number=number, day_type=day_type, time_slot=time_slot or '', merged_into__isnull=True,
     ).exclude(pk__in=list(exclude_ids)).first()
 
 
@@ -737,7 +737,7 @@ def two_day_room_conflict(term_id, is_online, day_type, schedule_days, time_slot
     mine = _slot_weekdays(day_type, schedule_days)
     if not mine:
         return None
-    qs = ClassSlot.objects.filter(term_id=term_id, is_online=bool(is_online), number=number).exclude(pk__in=list(exclude_ids))
+    qs = ClassSlot.objects.filter(term_id=term_id, is_online=bool(is_online), number=number, merged_into__isnull=True).exclude(pk__in=list(exclude_ids))
     for other in qs:
         if day_type != 'two_day' and other.day_type != 'two_day':
             continue
@@ -802,8 +802,8 @@ class ClassSlotDetailView(generics.RetrieveUpdateDestroyAPIView):
             eff_online = eff_online.strip().lower() in ('1', 'true', 'yes', 'on')
         new_teacher = ((data.get('teacher_name') if 'teacher_name' in data else obj.teacher_name) or '').strip()
 
-        # خواسته: توی هر ردیفِ روز+ساعت، یک استاد فقط همزمان روی یک کلاس باشد — ولی فقط بین کلاس‌های
-        # «همان ترم». استادِ ترم‌های دیگر (از جمله «استاد ترم قبل» که فقط یک نام راهنماست) هیچ تداخلی نمی‌سازد.
+        # تداخل استاد فقط بین تخصیص‌های قطعیِ همان ترم بررسی می‌شود؛ استادِ کلاس‌های هنوز قطعی‌نشده
+        # و استادِ ترم‌های دیگر (از جمله «استاد ترم قبل» که فقط یک نام راهنماست) تداخلی ایجاد نمی‌کنند.
         # اگر استاد/ترم/روز/ساعت این کلاس تغییری نکرده، سابقهٔ قبلی جلوی ویرایش بقیهٔ فیلدها (مثل محل) را نمی‌گیرد.
         teacher_scope_changed = (
             new_teacher.lower() != (obj.teacher_name or '').strip().lower()
@@ -812,7 +812,7 @@ class ClassSlotDetailView(generics.RetrieveUpdateDestroyAPIView):
         if new_teacher and teacher_scope_changed:
             conflict = ClassSlot.objects.filter(
                 day_type=eff_day, time_slot=eff_time or '', term_id=eff_term,
-                teacher_name__iexact=new_teacher,
+                teacher_name__iexact=new_teacher, teacher_confirmed=True,
             ).exclude(pk=obj.pk).first()
             if conflict:
                 return Response(
@@ -3947,6 +3947,7 @@ class LevelProgressionSkipReportView(APIView):
     permission_classes = [IsAuthenticated]
 
     HEADERS = [
+        'ردیف',
         'نام و نام‌خانوادگی', 'کد ملی', 'شماره همراه',
         'آخرین ترم تحصیل‌شده', 'سطح قبلی', 'کلاس قبلی', 'روز کلاس قبلی', 'ساعت کلاس قبلی', 'استاد قبلی',
         'ترم جاری', 'سطح فعلی', 'کلاس فعلی', 'روز کلاس فعلی', 'ساعت کلاس فعلی', 'استاد فعلی',
@@ -3954,8 +3955,9 @@ class LevelProgressionSkipReportView(APIView):
     ]
 
     @staticmethod
-    def _cell_values(row):
+    def _cell_values(row, row_number):
         return [
+            row_number,
             row['student_name'], row['national_code'], row['phone'],
             row['previous_term_title'], row['previous_level'], row['previous_class_number'],
             row['previous_day'], row['previous_time_slot'], row['previous_teacher'],
@@ -4155,6 +4157,32 @@ class LevelProgressionSkipReportView(APIView):
                     },
                 })
 
+        if results:
+            from group_classes.models import GroupSession, GroupSessionParticipant
+            result_student_ids = [row['student_id'] for row in results]
+            remedial_participants = GroupSessionParticipant.objects.filter(
+                student_id__in=result_student_ids,
+                group_session__session_type=GroupSession.SessionType.MAKEUP,
+            ).filter(
+                Q(group_session__notes__contains='[sequence-skip-remedial]')
+                | Q(group_session__notes__startswith='ایجاد خودکار هنگام ادغام کلاس مبدأ')
+            ).select_related('group_session').order_by('-group_session__created_at', '-group_session_id')
+            remedial_by_student = {}
+            for participant in remedial_participants:
+                remedial_by_student.setdefault(participant.student_id, []).append(participant.group_session)
+            for row in results:
+                groups = remedial_by_student.get(row['student_id'], [])
+                if groups:
+                    row['operations'].append({
+                        'kind': 'sequence-remedial-group',
+                        'label': 'کلاس جبرانی ایجاد شد',
+                        'id': groups[0].pk,
+                        'status': 'ساخته شد',
+                        'level': groups[0].language_level,
+                        'sessions': groups[0].session_count,
+                        'summary': f'کلاس جبرانی گروهی سطح {groups[0].language_level} با {groups[0].session_count} جلسه ایجاد شده است.',
+                    })
+                    row['operation_status_text'] = 'کلاس جبرانی ایجاد شد'
         results.sort(key=lambda row: (row['student_name'].casefold(), row['national_code']))
         if request.query_params.get('format') == 'xlsx':
             try:
@@ -4188,7 +4216,7 @@ class LevelProgressionSkipReportView(APIView):
                 cell.fill = PatternFill('solid', fgColor='1F6FEB')
                 cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
                 cell.border = border
-            export_values = [self._cell_values(item) for item in results]
+            export_values = [self._cell_values(item, row_number) for row_number, item in enumerate(results, start=1)]
             for row_index, item in enumerate(results, start=header_row + 1):
                 for column_index, value in enumerate(export_values[row_index - header_row - 1], start=1):
                     cell = sheet.cell(row=row_index, column=column_index, value=str(value or ''))
@@ -4221,6 +4249,122 @@ class LevelProgressionSkipReportView(APIView):
             'count': len(results),
             'results': results,
         })
+
+    def post(self, request):
+        """ساخت یک کلاس جبرانی گروهی برای افراد انتخاب‌شده از گزارش پرش سطح."""
+        if not can_edit_menu(request.user, 'class-management'):
+            return Response({'error': 'دسترسی ویرایش ندارید'}, status=status.HTTP_403_FORBIDDEN)
+        from group_classes.models import GroupSession, GroupSessionParticipant, ensure_meetings
+
+        try:
+            term_id = int(request.data.get('current_term_id'))
+            student_ids = list(dict.fromkeys(int(value) for value in request.data.get('student_ids', [])))
+            session_count = int(request.data.get('session_count'))
+        except (TypeError, ValueError):
+            return Response({'error': 'ترم، افراد انتخاب‌شده و تعداد جلسه را به‌درستی وارد کنید'}, status=status.HTTP_400_BAD_REQUEST)
+        level_code = str(request.data.get('level') or '').strip()
+        if len(student_ids) < 2:
+            return Response({'error': 'برای تشکیل کلاس جبرانی گروهی، دست‌کم دو نفر انتخاب کنید'}, status=status.HTTP_400_BAD_REQUEST)
+        if len(student_ids) > 80:
+            return Response({'error': 'حداکثر ۸۰ نفر را می‌توان در یک کلاس گروهی انتخاب کرد'}, status=status.HTTP_400_BAD_REQUEST)
+        if not 1 <= session_count <= 100:
+            return Response({'error': 'تعداد جلسات باید بین ۱ تا ۱۰۰ باشد'}, status=status.HTTP_400_BAD_REQUEST)
+        current_term = Term.objects.filter(pk=term_id).first()
+        if not current_term:
+            return Response({'error': 'ترم جاری پیدا نشد'}, status=status.HTTP_404_NOT_FOUND)
+
+        levels = list(StandardLevel.objects.all().order_by('age_group', 'order', 'code'))
+        level_by_key = {_normalize_level(item.code): item for item in levels}
+        chosen_level = level_by_key.get(_normalize_level(level_code))
+        if not chosen_level:
+            return Response({'error': 'سطح جبرانی انتخاب‌شده معتبر نیست'}, status=status.HTTP_400_BAD_REQUEST)
+        positions = {
+            _normalize_level(item.code): (item.age_group, index)
+            for group in {item.age_group for item in levels}
+            for index, item in enumerate([level for level in levels if level.age_group == group])
+        }
+
+        current_enrollments = list(ClassSlotEnrollment.objects.filter(
+            student_id__in=student_ids,
+            class_slot__term=current_term,
+            student__role='student',
+            payment_verified=True,
+        ).filter(Q(is_carryover=False) | Q(carryover_confirmed=True)).select_related(
+            'student', 'class_slot', 'class_slot__term',
+        ).order_by('student_id', 'created_at', 'id'))
+        current_by_student = {}
+        for enrollment in current_enrollments:
+            current_by_student.setdefault(enrollment.student_id, []).append(enrollment)
+        if set(current_by_student) != set(student_ids):
+            return Response({'error': 'یکی از افراد انتخاب‌شده دیگر در ترم جاری واجد شرایط گزارش نیست؛ فهرست را تازه‌سازی کنید'}, status=status.HTTP_400_BAD_REQUEST)
+
+        earlier_term_filter = (
+            Q(class_slot__term__year__lt=current_term.year)
+            | Q(class_slot__term__year=current_term.year, class_slot__term__term_number__lt=current_term.term_number)
+        )
+        previous_enrollments = ClassSlotEnrollment.objects.filter(
+            student_id__in=student_ids,
+            student__role='student',
+            class_slot__term__isnull=False,
+            payment_verified=True,
+        ).filter(earlier_term_filter).filter(
+            Q(is_carryover=False) | Q(carryover_confirmed=True)
+        ).select_related('class_slot').order_by(
+            'student_id', '-class_slot__term__year', '-class_slot__term__term_number', '-created_at', '-id',
+        )
+        previous_by_student = {}
+        for enrollment in previous_enrollments:
+            previous_by_student.setdefault(enrollment.student_id, enrollment)
+        if set(previous_by_student) != set(student_ids):
+            return Response({'error': 'برای یکی از افراد سابقهٔ ترم قبلی پیدا نشد؛ فهرست را تازه‌سازی کنید'}, status=status.HTTP_400_BAD_REQUEST)
+
+        for student_id in student_ids:
+            previous_slot = previous_by_student[student_id].class_slot
+            previous_level = level_by_key.get(_normalize_level(previous_slot.assigned_level))
+            previous_position = positions.get(_normalize_level(previous_slot.assigned_level))
+            if not previous_level or not previous_position or previous_level.is_terminal:
+                return Response({'error': 'یکی از افراد دیگر پرش سطح قابل پیگیری ندارد؛ فهرست را تازه‌سازی کنید'}, status=status.HTTP_400_BAD_REQUEST)
+            skipped = set()
+            previous_group, previous_index = previous_position
+            for enrollment in current_by_student[student_id]:
+                current_position = positions.get(_normalize_level(enrollment.class_slot.assigned_level))
+                if not current_position or current_position[0] != previous_group or current_position[1] <= previous_index + 1:
+                    continue
+                skipped.update(
+                    level.code for level in levels
+                    if level.age_group == previous_group
+                    and previous_index < positions[_normalize_level(level.code)][1] < current_position[1]
+                )
+            if not any(_normalize_level(code) == _normalize_level(chosen_level.code) for code in skipped):
+                return Response({'error': f'سطح {chosen_level.code} برای همهٔ افراد انتخاب‌شده، سطح جاافتادهٔ مشترک نیست'}, status=status.HTTP_400_BAD_REQUEST)
+
+        student_slots = [enrollment.class_slot for enrollment in current_enrollments]
+        is_online = bool(student_slots) and all(slot.is_online for slot in student_slots)
+        meeting_links = list(dict.fromkeys(slot.meeting_link for slot in student_slots if slot.meeting_link))
+        with transaction.atomic():
+            group_session = GroupSession.objects.create(
+                session_type=GroupSession.SessionType.MAKEUP,
+                title=f'جبرانی گروهی رعایت توالی سطح {chosen_level.code}',
+                is_online=is_online,
+                meeting_link=meeting_links[0] if is_online and len(meeting_links) == 1 else '',
+                language_level=chosen_level.code,
+                session_count=session_count,
+                capacity=max(2, len(student_ids)),
+                notes=f'[sequence-skip-remedial] ایجاد از گزارش رعایت‌نشدن توالی سطوح ترم {current_term.title}.',
+                created_by=request.user,
+            )
+            GroupSessionParticipant.objects.bulk_create(
+                [GroupSessionParticipant(group_session=group_session, student_id=student_id) for student_id in student_ids],
+                ignore_conflicts=True,
+            )
+            ensure_meetings(group_session)
+        return Response({
+            'message': f'کلاس جبرانی گروهی سطح {chosen_level.code} برای {len(student_ids)} نفر با {session_count} جلسه ایجاد شد.',
+            'group_session_id': group_session.pk,
+            'student_count': len(student_ids),
+            'level': chosen_level.code,
+            'session_count': session_count,
+        }, status=status.HTTP_201_CREATED)
 
 
 class TermRetentionFollowUpView(APIView):
@@ -7258,7 +7402,7 @@ class BulkClassSlotActionView(APIView):
         if not day_types:
             return Response({'error': 'حداقل یک روز (زوج/فرد/پنجشنبه‌صبح/پنجشنبه‌عصر/جمعه) را انتخاب کنید'}, status=status.HTTP_400_BAD_REQUEST)
 
-        qs = ClassSlot.objects.filter(day_type__in=day_types)
+        qs = ClassSlot.objects.filter(merged_into__isnull=True, day_type__in=day_types)
         if time_slots:
             qs = qs.filter(time_slot__in=time_slots)
         if term_id:
@@ -7278,7 +7422,7 @@ class BulkClassSlotActionView(APIView):
             from django.utils import timezone as _tz
             with_teacher = qs.exclude(teacher_name='')
             cleared = with_teacher.count()
-            with_teacher.update(teacher_name='', updated_at=_tz.now())
+            with_teacher.update(teacher_name='', teacher_confirmed=False, updated_at=_tz.now())
             return Response({'message': f'استاد {cleared} کلاس حذف شد و این کلاس‌ها بدون استاد شدند', 'cleared_count': cleared, 'matched_count': match_count})
 
         if action == 'delete':
@@ -7306,6 +7450,8 @@ class BulkClassSlotActionView(APIView):
             try:
                 for k, v in updates.items():
                     setattr(slot, k, v)
+                if 'teacher_name' in updates:
+                    slot.teacher_confirmed = bool(str(slot.teacher_name or '').strip())
                 slot.full_clean()
                 slot.save()
                 updated += 1
