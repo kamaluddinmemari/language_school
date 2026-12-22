@@ -550,12 +550,22 @@ class ClassSlotEnrollment(models.Model):
         Term, on_delete=models.SET_NULL, null=True, blank=True, related_name='carried_class_enrollments',
     )
     created_at = models.DateTimeField(auto_now_add=True)
+    carryover_confirmed_at = models.DateTimeField(null=True, blank=True, help_text='زمان قطعی شدن ثبت‌نام دانش‌آموز منتقل‌شده؛ مبنای آمار جلسه‌ای')
 
     class Meta:
         ordering = ['created_at']
         constraints = [
             models.UniqueConstraint(fields=['class_slot', 'student'], name='unique_student_per_class_slot')
         ]
+
+    def save(self, *args, **kwargs):
+        # فقط لحظهٔ «قطعی شدن» ثبت می‌شود؛ ذخیرهٔ دوبارهٔ رکوردهای قطعیِ قدیمی تاریخ امروز نمی‌گیرد
+        if self.is_carryover and self.carryover_confirmed and not self.carryover_confirmed_at and (
+                not self.pk or type(self).objects.filter(pk=self.pk, carryover_confirmed=False).exists()):
+            self.carryover_confirmed_at = timezone.now()
+            if kwargs.get('update_fields') is not None:
+                kwargs['update_fields'] = list(kwargs['update_fields']) + ['carryover_confirmed_at']
+        super().save(*args, **kwargs)
 
     @property
     def created_at_jalali(self):

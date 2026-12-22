@@ -3,6 +3,7 @@ from django.db.models.functions import Coalesce
 from django.db import transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
+from datetime import timedelta
 from rest_framework import generics, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -237,6 +238,29 @@ class LibraryStatsView(APIView):
         total_stock_value = sum(b.stock_value for b in books)
         total_predicted_need = 0
 
+        # «شارژ معتبر» فقط افزودن‌های گروهی است: در یک روز یا دو روز متوالی
+        # برای حداقل پنج عنوان متفاوت کتاب ثبت شده باشد. افزودن‌های تک‌کتابی
+        # (از جمله برگرداندن کسر اشتباه) عمداً مبنای موجودی محسوب نمی‌شوند.
+        all_additions = sorted(
+            [addition for book in books for addition in book.stock_additions.all()],
+            key=lambda addition: (addition.added_at, addition.id),
+        )
+        qualifying_windows = []
+        for index, first in enumerate(all_additions):
+            first_day = timezone.localtime(first.added_at).date()
+            window = [addition for addition in all_additions
+                      if first_day <= timezone.localtime(addition.added_at).date() <= first_day + timedelta(days=1)]
+            if len({addition.book_id for addition in window}) >= 5:
+                qualifying_windows.append(window)
+        latest_qualifying_window = max(
+            qualifying_windows,
+            key=lambda window: max(addition.added_at for addition in window),
+            default=[],
+        )
+        qualifying_by_book = {}
+        for addition in latest_qualifying_window:
+            qualifying_by_book.setdefault(addition.book_id, []).append(addition)
+
         books_data = []
         period_sales_quantity = 0
         period_sales_revenue = 0
@@ -266,6 +290,26 @@ class LibraryStatsView(APIView):
             period_profit += b_profit
 
             data = BookSerializer(b, context=ser_ctx).data
+
+            # موجودی هر کتاب به‌صورت FIFO بین شارژ اولیه و افزودن‌های بعدی پخش می‌شود
+            # تا کارت بتواند باقی‌ماندهٔ آخرین شارژ و آخرین افزودن را جداگانه نشان دهد.
+            qualifying_for_book = qualifying_by_book.get(b.pk, [])
+            baseline_quantity = sum(int(addition.quantity or 0) for addition in qualifying_for_book)
+            baseline_last_added_at = max((addition.added_at for addition in qualifying_for_book), default=None)
+            sales_after_baseline = sum(
+                int(sale.quantity or 0) for sale in b.sales.all()
+                if baseline_last_added_at and sale.sold_at > baseline_last_added_at
+            )
+            baseline_remaining = max(0, baseline_quantity - sales_after_baseline)
+            # اگر هنوز هیچ شارژ گروهی ثبت نشده، برای سازگاری با داده‌های قدیمی
+            # موجودی اولیهٔ خود کتاب را نمایش می‌دهیم.
+            if not qualifying_for_book:
+                baseline_quantity = int(b.initial_stock or 0)
+                baseline_remaining = min(int(b.current_stock or 0), baseline_quantity)
+            data['last_charge_quantity'] = baseline_quantity
+            data['last_charge_remaining'] = baseline_remaining
+            data['last_addition_quantity'] = baseline_quantity
+            data['last_addition_remaining'] = baseline_remaining
             total_predicted_need += data['order_needed']
             data['period_sales_quantity'] = b_sales_qty
             data['period_sales_revenue'] = b_sales_rev

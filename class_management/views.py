@@ -45,8 +45,10 @@ from accounts.menu_permissions import can_edit_menu, can_view_menu
 from .allocation import allocate_classes
 from .disciplinary import disciplinary_guard
 from .carryover import sync_carryover_followup_list, create_awaiting_debtor, finalize_registration, register_student_in_slot, gray_enrollments
-from .attendance import DEFAULT_SESSION_COUNT, jalali_date, roster_attendance_payload, session_date_and_sub, session_dates_for_slot, term_holiday_warnings_for_slot
+from .attendance import DEFAULT_SESSION_COUNT, attendance_session_dates_for_slot, jalali_date, roster_attendance_payload, session_date_and_sub, session_dates_for_slot, term_holiday_warnings_for_slot
 from .teacher_status import teacher_display as _teacher_display
+from . import session_stats
+from .models import get_current_term
 from core.excel_font import apply_excel_font
 
 # منسوخ — از تنظیمات دسترسی (accounts.menu_permissions.can_edit_menu) جایگزین شد.
@@ -3598,6 +3600,144 @@ class EnrollmentTermChartView(APIView):
             'bars': bars,
             'age_groups': age_payload,
             'total': len({sid for ids in confirmed_buckets.values() for sid in ids} | {sid for ids in waiting_buckets.values() for sid in ids}),
+        })
+
+
+class TermSessionRegistrationComparisonView(APIView):
+    """
+    آمار دقیق ثبت‌نام قطعی، جلسه‌به‌جلسه، برای ترم انتخابی و سه ترم قبل
+    (به تفکیک روز زوج/فرد/پنجشنبه/جمعه، جنسیت و سطح). قواعد در session_stats.py.
+    """
+    permission_classes = [IsAuthenticated]
+
+    @staticmethod
+    def _registration_dates(term):
+        """
+        تاریخ «قطعی شدن» ثبت‌نام هر فرد: اول ثبت‌نام قطعی کلاس، بعد پیگیری/ورودی جدید، بعد تعیین سطح.
+        خروجی: ({کلید فرد: تاریخ}, {کلیدهایی که تاریخشان تقریبی است})
+        """
+        from leads.models import NewLead, UnregisteredStudent
+
+        def local(value):
+            if not value:
+                return None
+            return timezone.localtime(value).date() if timezone.is_aware(value) else value.date()
+
+        tiers, estimated = ({}, {}, {}), set()
+
+        def put(tier, key, value):
+            if key and value and (key not in tiers[tier] or value < tiers[tier][key]):
+                tiers[tier][key] = value
+
+        enrollments = ClassSlotEnrollment.objects.filter(
+            class_slot__term_id=term.id, payment_verified=True,
+        ).filter(Q(is_carryover=False) | Q(carryover_confirmed=True)).select_related('student')
+        approximate = {}
+        for enrollment in enrollments:
+            st = enrollment.student
+            key = _registered_person_key(st.national_code, st.phone, st.first_name, st.last_name)
+            if enrollment.is_carryover:
+                when = local(enrollment.carryover_confirmed_at)
+                if not when:
+                    # ثبت‌نام‌های قدیمیِ انتقالی: زمان تأیید ذخیره نشده بود
+                    when = local(enrollment.created_at)
+                    if when and term.pre_registration_start and when < term.pre_registration_start:
+                        when = term.pre_registration_start
+                    if when and (key not in approximate or when < approximate[key]):
+                        approximate[key] = when
+                    continue
+            else:
+                when = local(enrollment.created_at)
+            put(0, key, when)
+        for key, when in approximate.items():
+            if key not in tiers[0]:
+                tiers[0][key] = when
+                estimated.add(key)
+        for model in (UnregisteredStudent, NewLead):
+            for item in model.objects.filter(term_id=term.id, status=model.Status.REGISTERED):
+                put(1, _registered_person_key(item.national_code, item.phone, item.first_name, item.last_name), local(item.registered_at))
+        for test in LevelTest.objects.filter(status=LevelTest.Status.COMPLETED, assigned_class_slot__term_id=term.id):
+            put(2, _registered_person_key(test.national_code, test.phone, test.first_name, test.last_name), local(test.updated_at))
+        merged = {}
+        for tier in reversed(tiers):
+            merged.update(tier)
+        return merged, estimated
+
+    def get(self, request):
+        if not (can_view_menu(request.user, 'class-management') or can_edit_menu(request.user, 'class-management')):
+            return Response({'error': 'دسترسی ندارید'}, status=status.HTTP_403_FORBIDDEN)
+        term_id = (request.query_params.get('term_id') or '').strip()
+        if term_id:
+            selected = Term.objects.filter(pk=term_id).first() if term_id.isdigit() else None
+        else:
+            selected = get_current_term(timezone.localdate())
+        if not selected:
+            return Response({'error': 'ترم انتخاب‌شده پیدا نشد'}, status=status.HTTP_404_NOT_FOUND)
+
+        ordered = list(Term.objects.all().order_by('start_date', 'id'))
+        index = next(i for i, item in enumerate(ordered) if item.id == selected.id)
+        terms = ordered[max(0, index - 3): index + 1]
+        today = timezone.localdate()
+
+        def jalali(value):
+            return jdatetime.date.fromgregorian(date=value).strftime('%Y/%m/%d')
+
+        payload_terms = []
+        for term in terms:
+            slots = {slot.id: slot for slot in ClassSlot.objects.filter(term=term)}
+            holidays = list(term.holidays.values_list('date', flat=True))
+            calendars = {group: session_stats.calendar_for(group, term.start_date, term.end_date, holidays)
+                         for group in session_stats.WEEKDAYS}
+            dates, estimated = self._registration_dates(term)
+            people, seen, estimated_count = [], set(), 0
+            # منبع واحد گزارش: همان فهرست یکپارچهٔ «ثبت‌نام‌شده‌ها»
+            for row in build_term_registered_rows(term):
+                if row.get('registration_state') != 'registered' or row['key'] in seen:
+                    continue
+                seen.add(row['key'])
+                slot = slots.get(row.get('slot_id'))
+                level = (row.get('level') or (slot.assigned_level if slot else '') or '').strip()
+                estimated_count += row['key'] in estimated
+                people.append({
+                    'group': session_stats.group_of(slot.day_type, slot.schedule_days) if slot else 'other',
+                    'gender': row.get('student_gender') or 'unknown',
+                    'level': 'بدون سطح' if level in ('', '—', '-') else level,
+                    'date': dates.get(row['key']),
+                    'estimated': row['key'] in estimated,
+                })
+            class_groups = {session_stats.group_of(s.day_type, s.schedule_days) for s in slots.values() if not s.merged_into_id}
+            payload_terms.append({
+                'id': term.id, 'title': term.title, 'year': term.year, 'term_number': term.term_number,
+                'start_date_jalali': term.start_date_jalali or '',
+                'pre_start_jalali': term.pre_registration_start_jalali or '',
+                'pre_end_jalali': term.pre_registration_end_jalali or '',
+                'pre_started': bool(term.pre_registration_start and term.pre_registration_start <= today),
+                'pre_open': bool(term.pre_registration_end and term.pre_registration_start and term.pre_registration_start <= today <= term.pre_registration_end),
+                'calendars': {group: [{'date': d.isoformat(), 'jalali': jalali(d), 'weekday': d.weekday(), 'held': d <= today}
+                                      for d in values] for group, values in calendars.items()},
+                'class_groups': sorted(class_groups),
+                'total': len(people),
+                'estimated_dates': estimated_count,
+                'cube': session_stats.aggregate(people, calendars, term.start_date, term.pre_registration_end),
+                'pre_window': session_stats.aggregate_pre_window(people, term.pre_registration_start, Term.PRE_REGISTRATION_DAYS),
+                'pre_days': [jalali(term.pre_registration_start + timedelta(days=i)) for i in range(Term.PRE_REGISTRATION_DAYS)]
+                if term.pre_registration_start else [],
+                'pre_days_held': min(Term.PRE_REGISTRATION_DAYS, max(0, (today - term.pre_registration_start).days + 1))
+                if term.pre_registration_start else 0,
+            })
+
+        levels_by_group = {}
+        for level in StandardLevel.objects.all().order_by('age_group', 'order', 'code'):
+            levels_by_group.setdefault(level.age_group, []).append(str(level.code).strip())
+        level_order, previous_level = [], {}
+        for codes in levels_by_group.values():
+            level_order.extend(codes)
+            for position in range(1, len(codes)):
+                previous_level[codes[position]] = codes[position - 1]
+
+        return Response({
+            'api_version': 'session-stats-v2', 'selected_term_id': selected.id, 'today_jalali': jalali(today),
+            'terms': payload_terms, 'level_order': level_order, 'previous_level': previous_level,
         })
 
 

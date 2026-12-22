@@ -80,6 +80,7 @@ class MonthlyPayrollSerializer(serializers.ModelSerializer):
     holiday_work_hours = serializers.ReadOnlyField()
     holiday_work_explanation = serializers.ReadOnlyField()
     holiday_work_pay = serializers.ReadOnlyField()
+    performance_bonus_explanation = serializers.ReadOnlyField()
     user_full_name = serializers.SerializerMethodField()
 
     class Meta:
@@ -98,7 +99,7 @@ class MonthlyPayrollSerializer(serializers.ModelSerializer):
             'excess_daily_leave_days_this_month', 'excess_daily_leave_hours_this_month',
             'approved_hourly_leave_hours_this_month', 'approved_leave_hours_this_month', 'leave_shift_breakdown_this_month', 'leave_credit_explanation',
             'is_seniority_eligible', 'seniority_base_annual', 'seniority_base_monthly', 'seniority_base_daily', 'seniority_base_hourly',
-            'component_amounts_this_month', 'holiday_work_hours', 'holiday_work_explanation', 'holiday_work_pay',
+            'component_amounts_this_month', 'holiday_work_hours', 'holiday_work_explanation', 'holiday_work_pay', 'performance_bonus_explanation',
             'acknowledged_at', 'acknowledged_at_jalali', 'created_at', 'updated_at',
         ]
         read_only_fields = ['id', 'acknowledged_at', 'created_at', 'updated_at']
@@ -218,3 +219,44 @@ class HolidayWorkAssignmentSerializer(serializers.ModelSerializer):
 
     def get_user_full_name(self, obj):
         return obj.user.get_full_name()
+
+
+from .models import EmployeePerformanceSettings, EmployeePerformanceRecord
+
+
+class EmployeePerformanceSettingsSerializer(serializers.ModelSerializer):
+    total_weight = serializers.ReadOnlyField()
+    class Meta:
+        model = EmployeePerformanceSettings
+        fields = ['id', 'attendance_weight', 'leave_weight', 'progress_weight', 'dropout_weight', 'unregistered_debtor_weight', 'speed_weight', 'satisfaction_weight', 'eligibility_threshold', 'max_bonus_percent', 'include_in_payslip', 'weekly_off_days', 'late_after_time', 'late_grace_minutes', 'total_weight', 'updated_at']
+        read_only_fields = ['id', 'total_weight', 'updated_at']
+
+    def validate_weekly_off_days(self, value):
+        parts = [p.strip() for p in str(value or '').split(',') if p.strip()]
+        if any(not p.isdigit() or not 0 <= int(p) <= 6 for p in parts):
+            raise serializers.ValidationError('روزهای تعطیل باید عددهای ۰ تا ۶ جداشده با ویرگول باشند')
+        return ','.join(parts)
+
+    def validate(self, attrs):
+        for name in ('attendance_weight', 'leave_weight', 'progress_weight', 'dropout_weight', 'unregistered_debtor_weight', 'speed_weight', 'satisfaction_weight'):
+            if name in attrs and not 0 <= int(attrs[name]) <= 100:
+                raise serializers.ValidationError({name: 'وزن باید بین ۰ تا ۱۰۰ باشد'})
+        if 'eligibility_threshold' in attrs and not 0 <= float(attrs['eligibility_threshold']) <= 100:
+            raise serializers.ValidationError({'eligibility_threshold': 'آستانه باید بین ۰ تا ۱۰۰ باشد'})
+        if 'max_bonus_percent' in attrs and not 0 <= float(attrs['max_bonus_percent']) <= 100:
+            raise serializers.ValidationError({'max_bonus_percent': 'درصد پاداش باید بین ۰ تا ۱۰۰ باشد'})
+        return attrs
+
+
+class EmployeePerformanceRecordSerializer(serializers.ModelSerializer):
+    user_full_name = serializers.SerializerMethodField()
+    total_score = serializers.ReadOnlyField()
+    eligible_for_bonus = serializers.ReadOnlyField()
+    threshold_used = serializers.ReadOnlyField()
+    bonus_explanation = serializers.ReadOnlyField()
+    class Meta:
+        model = EmployeePerformanceRecord
+        fields = ['id', 'user', 'user_full_name', 'period_type', 'period_start', 'period_end', 'attendance_score', 'leave_score', 'progress_score', 'dropout_score', 'unregistered_debtor_score', 'speed_score', 'satisfaction_score', 'satisfaction_entered', 'notes', 'approved_for_payslip', 'bonus_rejected', 'bonus_percent', 'bonus_amount', 'total_score', 'eligible_for_bonus', 'threshold_used', 'bonus_explanation', 'source', 'breakdown', 'weights_snapshot', 'coaching', 'is_final', 'computed_at', 'created_at', 'updated_at']
+        read_only_fields = fields
+    def get_user_full_name(self, obj):
+        return obj.user.get_full_name() or obj.user.username

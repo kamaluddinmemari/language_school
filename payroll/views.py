@@ -5,6 +5,7 @@ from rest_framework.permissions import IsAuthenticated
 from django.utils import timezone
 from django.contrib.auth import get_user_model
 from django.db.models import Q
+import jdatetime
 
 from .models import EmployeeProfile, SalaryProfile, MonthlyPayroll, LeaveBalance, LeaveRequest, AttendanceLog, OfficialHoliday, HolidayWorkAssignment, OfficeQrToken
 from .serializers import (
@@ -679,3 +680,254 @@ class HolidayWorkAssignmentDetailView(generics.RetrieveUpdateDestroyAPIView):
         from accounts.menu_permissions import can_edit_menu
         can_manage = is_admin(self.request.user) or can_edit_menu(self.request.user, 'payroll')
         return HolidayWorkAssignment.objects.select_related('holiday', 'user').all() if can_manage else HolidayWorkAssignment.objects.none()
+
+
+from django.core.cache import cache
+from .models import EmployeePerformanceSettings, EmployeePerformanceRecord
+from .serializers import EmployeePerformanceSettingsSerializer, EmployeePerformanceRecordSerializer
+from . import performance_engine as perf_engine
+
+
+def _can_manage_performance(user):
+    from accounts.menu_permissions import can_edit_menu
+    return is_admin(user) or can_edit_menu(user, 'payroll')
+
+
+def _parse_date(value):
+    import datetime as _dt
+    try:
+        return _dt.date.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+class EmployeePerformanceSettingsView(APIView):
+    permission_classes = [IsAuthenticated]
+    def get(self, request):
+        return Response(EmployeePerformanceSettingsSerializer(EmployeePerformanceSettings.current()).data)
+    def patch(self, request):
+        if not _can_manage_performance(request.user):
+            return Response({'error': 'فقط مدیر می‌تواند تنظیمات امتیازدهی را تغییر دهد'}, status=status.HTTP_403_FORBIDDEN)
+        obj = EmployeePerformanceSettings.current()
+        serializer = EmployeePerformanceSettingsSerializer(obj, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        incoming = {name: serializer.validated_data.get(name, getattr(obj, name)) for name in (
+            'attendance_weight', 'leave_weight', 'progress_weight', 'dropout_weight',
+            'unregistered_debtor_weight', 'speed_weight', 'satisfaction_weight')}
+        if sum(incoming.values()) <= 0:
+            return Response({'error': 'جمع وزن‌ها باید بیشتر از صفر باشد'}, status=status.HTTP_400_BAD_REQUEST)
+        serializer.save()
+        cache.delete_many([k for k in cache.get('performance_refresh_keys', [])])
+        return Response(serializer.data)
+
+
+class EmployeePerformanceRecordListCreateView(generics.ListCreateAPIView):
+    permission_classes = [IsAuthenticated]
+    serializer_class = EmployeePerformanceRecordSerializer
+    def get_queryset(self):
+        qs = EmployeePerformanceRecord.objects.select_related('user')
+        if is_admin(self.request.user) or self.request.user.role in ('office', 'evaluator'):
+            user_id = self.request.query_params.get('user')
+            return qs.filter(user_id=user_id) if user_id else qs
+        return qs.filter(user=self.request.user)
+    def create(self, request, *args, **kwargs):
+        """ثبت دستی امتیاز حذف شد: این مسیر فقط رضایت مدیر/توضیح را ثبت و دورهٔ خواسته‌شده را از روی داده‌ها محاسبه می‌کند."""
+        if not _can_manage_performance(request.user):
+            return Response({'error': 'فقط مدیر می‌تواند امتیاز عملکرد ثبت کند'}, status=status.HTTP_403_FORBIDDEN)
+        user = User.objects.filter(pk=request.data.get('user'), role__in=perf_engine.STAFF_ROLES, is_active=True).first()
+        if not user:
+            return Response({'error': 'کارمند انتخاب‌شده معتبر نیست'}, status=status.HTTP_400_BAD_REQUEST)
+        ptype = request.data.get('period_type') or 'monthly'
+        if ptype not in ('daily', 'weekly', 'monthly'):
+            return Response({'error': 'نوع دوره نامعتبر است'}, status=status.HTTP_400_BAD_REQUEST)
+        day = _parse_date(request.data.get('period_start')) or timezone.localdate()
+        start, end = perf_engine.period_for(ptype, day)
+        satisfaction = request.data.get('satisfaction_score')
+        if satisfaction in ('', None):
+            satisfaction = None
+        else:
+            try:
+                satisfaction = float(satisfaction)
+            except (TypeError, ValueError):
+                return Response({'error': 'نمرهٔ رضایت باید عدد باشد'}, status=status.HTTP_400_BAD_REQUEST)
+            if not 0 <= satisfaction <= 100:
+                return Response({'error': 'نمرهٔ رضایت باید بین ۰ تا ۱۰۰ باشد'}, status=status.HTTP_400_BAD_REQUEST)
+        record = perf_engine.refresh_record(user, ptype, start, end, force=True, by=request.user, satisfaction=satisfaction, notes=request.data.get('notes'))
+        if record is None:
+            return Response({'error': 'برای این دوره داده‌ای برای سنجش وجود ندارد (مثلاً روز تعطیل)'}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(EmployeePerformanceRecordSerializer(record).data, status=status.HTTP_201_CREATED)
+
+
+class EmployeePerformanceRecordDetailView(generics.RetrieveUpdateDestroyAPIView):
+    permission_classes = [IsAuthenticated]
+    serializer_class = EmployeePerformanceRecordSerializer
+    def get_queryset(self):
+        qs = EmployeePerformanceRecord.objects.select_related('user')
+        return qs if is_admin(self.request.user) or self.request.user.role in ('office', 'evaluator') else qs.filter(user=self.request.user)
+    def update(self, request, *args, **kwargs):
+        if not _can_manage_performance(request.user):
+            return Response({'error': 'دسترسی ویرایش ندارید'}, status=status.HTTP_403_FORBIDDEN)
+        obj = self.get_object()
+        satisfaction = request.data.get('satisfaction_score')
+        if satisfaction in ('', None):
+            satisfaction = None
+        else:
+            try:
+                satisfaction = float(satisfaction)
+            except (TypeError, ValueError):
+                return Response({'error': 'نمرهٔ رضایت باید عدد باشد'}, status=status.HTTP_400_BAD_REQUEST)
+            if not 0 <= satisfaction <= 100:
+                return Response({'error': 'نمرهٔ رضایت باید بین ۰ تا ۱۰۰ باشد'}, status=status.HTTP_400_BAD_REQUEST)
+        record = perf_engine.refresh_record(obj.user, obj.period_type, obj.period_start, obj.period_end, force=True,
+                                            by=request.user, satisfaction=satisfaction, notes=request.data.get('notes'))
+        return Response(EmployeePerformanceRecordSerializer(record or obj).data)
+    def destroy(self, request, *args, **kwargs):
+        if not _can_manage_performance(request.user):
+            return Response({'error': 'دسترسی حذف ندارید'}, status=status.HTTP_403_FORBIDDEN)
+        return super().destroy(request, *args, **kwargs)
+
+
+class EmployeePerformanceRecalculateView(APIView):
+    """محاسبهٔ مجدد اجباری (حتی برای دورهٔ قفل‌شده) — فقط مدیر؛ مثلاً پس از اصلاح داده‌های مبنا."""
+    permission_classes = [IsAuthenticated]
+    def post(self, request):
+        if not _can_manage_performance(request.user):
+            return Response({'error': 'فقط مدیر می‌تواند محاسبه مجدد انجام دهد'}, status=status.HTTP_403_FORBIDDEN)
+        users = User.objects.filter(pk=request.data['user']) if request.data.get('user') else perf_engine.staff_users()
+        count = 0
+        for user in users.filter(role__in=perf_engine.STAFF_ROLES, is_active=True):
+            for record in EmployeePerformanceRecord.objects.filter(user=user, source='auto'):
+                perf_engine.refresh_record(user, record.period_type, record.period_start, record.period_end, force=True, by=request.user)
+                count += 1
+            perf_engine.refresh_user(user)
+        cache.delete_many(list(cache.get('performance_refresh_keys', [])))
+        return Response({'recalculated': count})
+
+
+def _refresh_cached(user):
+    key = f'performance_refresh_{user.pk}'
+    # قفل پیش از محاسبه گرفته می‌شود تا درخواست‌های همزمان دوباره و با هم در دیتابیس ننویسند
+    if not cache.add(key, 1, 300):
+        return
+    try:
+        perf_engine.refresh_user(user)
+    except Exception:
+        cache.delete(key)
+        raise
+    keys = set(cache.get('performance_refresh_keys', []))
+    keys.add(key)
+    cache.set('performance_refresh_keys', list(keys), 3600)
+
+
+class EmployeePerformanceSummaryView(APIView):
+    permission_classes = [IsAuthenticated]
+    def get(self, request):
+        manager_view = is_admin(request.user)
+        users = list(perf_engine.staff_users()) if manager_view else [request.user]
+        user_id = request.query_params.get('user')
+        if user_id and manager_view:
+            users = [u for u in users if str(u.pk) == str(user_id)] or users
+        if request.user.role in perf_engine.STAFF_ROLES or manager_view:
+            for user in users:
+                if user.role in perf_engine.STAFF_ROLES:
+                    try:
+                        _refresh_cached(user)
+                    except Exception:
+                        import logging
+                        logging.getLogger(__name__).exception('performance refresh failed for %s', user.pk)
+        settings_obj = EmployeePerformanceSettings.current()
+        qs = EmployeePerformanceRecord.objects.select_related('user').filter(user__in=users).order_by('-period_start', 'user_id')
+        records = list(qs[:1500])
+        ranking = []
+        today = timezone.localdate()
+        month_start, month_end = perf_engine.jalali_month_range(today)
+        for user in users:
+            monthly = [r for r in records if r.user_id == user.id and r.period_type == 'monthly']
+            if not monthly:
+                continue
+            overall = perf_engine.overall_score(monthly)
+            current = next((r for r in monthly if r.period_start == month_start), None) or sorted(monthly, key=lambda r: r.period_start)[-1]
+            ranking.append({
+                'user': user.id, 'name': user.get_full_name() or user.username, 'score': overall, 'overall_score': overall, 'rank': None,
+                'months_counted': len(monthly), 'eligible': current.eligible_for_bonus, 'record_id': current.id,
+                'current_month_score': current.total_score, 'bonus_percent': current.bonus_percent, 'bonus_amount': current.bonus_amount,
+                'payslip_approved': current.approved_for_payslip, 'is_current_month': current.period_start == month_start,
+                'coaching': current.coaching, 'status': 'strong' if overall >= 90 else ('ok' if overall >= 75 else 'weak'),
+            })
+        ranking.sort(key=lambda item: item['score'], reverse=True)
+        for index, item in enumerate(ranking, 1):
+            item['rank'] = index
+        alerts = [{'user': r.user_id, 'name': r.user.get_full_name() or r.user.username, 'record_id': r.id,
+                   'score': r.total_score, 'bonus_percent': r.bonus_percent, 'bonus_amount': r.bonus_amount,
+                   'month': '/'.join(map(str, r.jalali_year_month))}
+                  for r in records if r.period_type == 'monthly' and r.period_end < today and r.eligible_for_bonus
+                  and r.bonus_amount and not r.approved_for_payslip and not r.bonus_rejected]
+        return Response({
+            'settings': EmployeePerformanceSettingsSerializer(settings_obj).data,
+            'records': EmployeePerformanceRecordSerializer(records, many=True).data,
+            'ranking': ranking,
+            'bonus_alerts': alerts,
+            'server_time': timezone.now().isoformat(),
+            'today': today.isoformat(),
+        })
+
+
+class FollowupTodayQuotaView(APIView):
+    """سهمیهٔ امروزِ پیگیری‌ها برای یک کارمند یا همهٔ کارمندان."""
+    permission_classes = [IsAuthenticated]
+    def get(self, request):
+        from class_management.models import Term, get_current_term
+        from . import quota
+        if request.user.role not in ('admin', 'office', 'employee', 'evaluator'):
+            return Response({'error': 'دسترسی ندارید'}, status=status.HTTP_403_FORBIDDEN)
+        term_id = str(request.query_params.get('term_id') or '')
+        today = timezone.localdate()
+        term = Term.objects.filter(pk=term_id).first() if term_id.isdigit() else get_current_term(today)
+        users = perf_engine.staff_users()
+        if request.user.role == 'employee':
+            users = users.filter(pk=request.user.pk)
+        elif str(request.query_params.get('employee_id') or '').isdigit():
+            users = users.filter(pk=request.query_params['employee_id'])
+        items = quota.today_quota(users, term, EmployeePerformanceSettings.current(), today) if term else {}
+        return Response({'date_jalali': quota.jalali(today), 'items': items})
+
+
+class EmployeePerformanceApplyPayslipView(APIView):
+    permission_classes = [IsAuthenticated]
+    def post(self, request, pk):
+        if not is_admin(request.user):
+            return Response({'error': 'فقط مدیر می‌تواند پاداش را تأیید یا رد کند'}, status=status.HTTP_403_FORBIDDEN)
+        record = EmployeePerformanceRecord.objects.filter(pk=pk).select_related('user').first()
+        if not record:
+            return Response({'error': 'رکورد پیدا نشد'}, status=status.HTTP_404_NOT_FOUND)
+        if record.period_type != 'monthly':
+            return Response({'error': 'پاداش فقط بر اساس امتیاز ماهانه به فیش می‌رود'}, status=status.HTTP_400_BAD_REQUEST)
+        approve = bool(request.data.get('approved', True))
+        reject = not approve and bool(request.data.get('reject'))
+        if (approve or reject) and record.period_end >= timezone.localdate():
+            return Response({'error': 'ماه هنوز تمام نشده است؛ تأیید یا رد بعد از پایان ماه انجام می‌شود'}, status=status.HTTP_400_BAD_REQUEST)
+        if (approve or reject) and not record.is_final:
+            record = perf_engine.refresh_record(record.user, 'monthly', record.period_start, record.period_end) or record
+        if approve and not record.eligible_for_bonus:
+            return Response({'error': 'امتیاز این ماه به آستانهٔ پاداش نرسیده است'}, status=status.HTTP_400_BAD_REQUEST)
+        record.approved_for_payslip = approve
+        record.bonus_rejected = reject
+        record.save(update_fields=['approved_for_payslip', 'bonus_rejected', 'updated_at'])
+        if approve or reject:
+            where = ' و در فیش حقوقی ثبت می‌شود' if approve and EmployeePerformanceSettings.current().include_in_payslip else ''
+            perf_engine.notify([record.user], 'تأیید پاداش' if approve else 'پاداش تأیید نشد',
+                               f'پاداش عملکرد شما ({record.bonus_amount:,} تومان) ' + (f'تأیید شد{where}.' if approve else 'توسط مدیر تأیید نشد.'))
+        year, month = record.jalali_year_month
+        year = int(request.data.get('jalali_year') or year)
+        month = int(request.data.get('jalali_month') or month)
+        if approve and EmployeePerformanceSettings.current().include_in_payslip:
+            payroll, _ = MonthlyPayroll.objects.get_or_create(user=record.user, jalali_year=year, jalali_month=month)
+            payroll.bonus_amount = record.bonus_amount
+            payroll.performance_record = record
+            payroll.save(update_fields=['bonus_amount', 'performance_record', 'updated_at'])
+        elif not approve:
+            for payroll in MonthlyPayroll.objects.filter(performance_record=record):
+                payroll.bonus_amount = 0
+                payroll.performance_record = None
+                payroll.save(update_fields=['bonus_amount', 'performance_record', 'updated_at'])
+        return Response(EmployeePerformanceRecordSerializer(record).data)

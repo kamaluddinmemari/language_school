@@ -212,6 +212,13 @@ class MonthlyPayroll(models.Model):
 
     # تایید کارمند («مشاهده و تایید فیش») — فقط خودِ کارمند می‌تواند این را بزند
     acknowledged_at = models.DateTimeField(null=True, blank=True)
+    # رکورد امتیاز ماهانه‌ای که مبنای پاداش این فیش است (برای استناد)
+    performance_record = models.ForeignKey('payroll.EmployeePerformanceRecord', null=True, blank=True, on_delete=models.SET_NULL, related_name='payslips')
+
+    @property
+    def performance_bonus_explanation(self):
+        record = self.performance_record
+        return record.bonus_explanation if record and self.bonus_amount else ''
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['user', 'jalali_year', 'jalali_month'], name='unique_payroll_per_user_month')]
@@ -1073,3 +1080,138 @@ def _holiday_hours_for_payroll(payroll):
 MonthlyPayroll.holiday_work_hours = property(_holiday_hours_for_payroll)
 MonthlyPayroll.holiday_work_explanation = property(lambda self: f'کارکرد تعطیلی رسمی: {self.holiday_work_hours:g} ساعت؛ با ضریب تنظیم‌شده محاسبه شد.' if self.holiday_work_hours else '')
 MonthlyPayroll.holiday_work_pay = property(lambda self: round(sum(float(log.worked_hours) * self.hourly_wage * (assignment.effective_multiplier - 1) for assignment in _holiday_work_for_payroll(self) for log in [AttendanceLog.objects.filter(user=self.user, date=assignment.holiday.date).first()] if log and log.worked_hours)))
+
+
+class EmployeePerformanceSettings(models.Model):
+    """تنظیمات قابل‌تغییر رتبه‌بندی و پاداش کارکنان اداری."""
+    key = models.CharField(max_length=30, unique=True, default='default')
+    attendance_weight = models.PositiveSmallIntegerField(default=25)
+    leave_weight = models.PositiveSmallIntegerField(default=10)
+    progress_weight = models.PositiveSmallIntegerField(default=20)
+    dropout_weight = models.PositiveSmallIntegerField(default=15)
+    unregistered_debtor_weight = models.PositiveSmallIntegerField(default=15)
+    speed_weight = models.PositiveSmallIntegerField(default=10)
+    satisfaction_weight = models.PositiveSmallIntegerField(default=5)
+    eligibility_threshold = models.DecimalField(max_digits=5, decimal_places=2, default=90)
+    max_bonus_percent = models.DecimalField(max_digits=5, decimal_places=2, default=10)
+    include_in_payslip = models.BooleanField(default=False)
+    weekly_off_days = models.CharField(max_length=20, default='4', help_text='روزهای تعطیل هفتگی به‌صورت شمارهٔ پایتون (دوشنبه=۰ ... جمعه=۴ ... یکشنبه=۶)، جداشده با ویرگول؛ پیش‌فرض فقط جمعه')
+    late_after_time = models.TimeField(null=True, blank=True, help_text='ساعت مجاز ورود؛ خالی = سنجش تأخیر غیرفعال')
+    late_grace_minutes = models.PositiveSmallIntegerField(default=10, help_text='مهلت ارفاقی تأخیر (دقیقه)')
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'تنظیمات امتیازدهی کارکنان'
+
+    @property
+    def off_weekdays(self):
+        return {int(x) for x in str(self.weekly_off_days or '').split(',') if x.strip().isdigit()}
+
+    @property
+    def weights(self):
+        return {name: getattr(self, name) for name in (
+            'attendance_weight', 'leave_weight', 'progress_weight', 'dropout_weight',
+            'unregistered_debtor_weight', 'speed_weight', 'satisfaction_weight')}
+
+    @property
+    def total_weight(self):
+        return sum(getattr(self, name) for name in (
+            'attendance_weight', 'leave_weight', 'progress_weight', 'dropout_weight',
+            'unregistered_debtor_weight', 'speed_weight', 'satisfaction_weight'))
+
+    @classmethod
+    def current(cls):
+        obj, _ = cls.objects.get_or_create(key='default')
+        return obj
+
+
+class EmployeePerformanceRecord(models.Model):
+    """ورودی‌های قابل‌ردگیری امتیاز عملکرد؛ امتیاز ماهانه از میانگین رکوردهای روزانه/هفتگی ساخته می‌شود."""
+    PERIOD_CHOICES = [('daily', 'روزانه'), ('weekly', 'هفتگی'), ('monthly', 'ماهانه')]
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='performance_records')
+    period_type = models.CharField(max_length=10, choices=PERIOD_CHOICES, default='weekly')
+    period_start = models.DateField()
+    period_end = models.DateField()
+    attendance_score = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    leave_score = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    progress_score = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    dropout_score = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    unregistered_debtor_score = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    speed_score = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    satisfaction_score = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    notes = models.TextField(blank=True, default='')
+    approved_for_payslip = models.BooleanField(default=False)
+    bonus_rejected = models.BooleanField(default=False, help_text='مدیر پاداش این ماه را رد کرده است')
+    bonus_percent = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    bonus_amount = models.PositiveIntegerField(default=0)
+    # --- محاسبهٔ خودکار و مستند ---
+    SOURCE_CHOICES = [('auto', 'خودکار'), ('manual', 'دستی (قدیمی)')]
+    source = models.CharField(max_length=10, choices=SOURCE_CHOICES, default='manual')
+    breakdown = models.JSONField(default=dict, blank=True, help_text='جزئیات مستند هر معیار: فرمول، اعداد مبنا، توصیه‌ها')
+    weights_snapshot = models.JSONField(default=dict, blank=True, help_text='وزن‌ها و آستانهٔ لحظهٔ محاسبه؛ تغییر بعدی تنظیمات، سابقه را عوض نمی‌کند')
+    coaching = models.JSONField(default=dict, blank=True, help_text='راهنمای بهبود: نقاط قوت/ضعف و اقدام‌های پیشنهادی')
+    final_score = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    satisfaction_entered = models.BooleanField(default=False)
+    is_final = models.BooleanField(default=False, help_text='دورهٔ تمام‌شده و قفل‌شده؛ فقط با «محاسبهٔ مجدد» مدیر تغییر می‌کند')
+    computed_at = models.DateTimeField(null=True, blank=True)
+    bonus_alert_sent = models.BooleanField(default=False)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-period_start', 'user_id']
+        constraints = [models.UniqueConstraint(fields=['user', 'period_type', 'period_start', 'period_end'], name='unique_employee_performance_period')]
+
+    @property
+    def total_score(self):
+        if self.final_score is not None:
+            return float(self.final_score)
+        if self.source == 'auto':
+            return 0.0
+        # رکوردهای دستیِ قدیمی با وزن‌های فعلی محاسبه می‌شوند
+        s = EmployeePerformanceSettings.current()
+        total = max(1, s.total_weight)
+        return round(sum(float(getattr(self, field)) * getattr(s, weight) for field, weight in (
+            ('attendance_score', 'attendance_weight'), ('leave_score', 'leave_weight'),
+            ('progress_score', 'progress_weight'), ('dropout_score', 'dropout_weight'),
+            ('unregistered_debtor_score', 'unregistered_debtor_weight'), ('speed_score', 'speed_weight'),
+            ('satisfaction_score', 'satisfaction_weight'))) / total, 2)
+
+    @property
+    def threshold_used(self):
+        snap = self.weights_snapshot or {}
+        if 'eligibility_threshold' in snap:
+            return float(snap['eligibility_threshold'])
+        return float(EmployeePerformanceSettings.current().eligibility_threshold)
+
+    @property
+    def eligible_for_bonus(self):
+        return self.total_score >= self.threshold_used
+
+    @property
+    def jalali_year_month(self):
+        jd = jdatetime.date.fromgregorian(date=self.period_end)
+        return jd.year, jd.month
+
+    @property
+    def bonus_explanation(self):
+        """متن مستند برای فیش حقوقی."""
+        if self.period_type != 'monthly' or not self.bonus_amount:
+            return ''
+        year, month = self.jalali_year_month
+        return (f'پاداش عملکرد {PERSIAN_MONTHS[month - 1]} {year}: امتیاز {self.total_score:g} از ۱۰۰ '
+                f'(آستانهٔ پاداش {self.threshold_used:g})؛ {float(self.bonus_percent):g}٪ حقوق پایه')
+
+
+class FollowupQuotaItem(models.Model):
+    """تاریخ ارجاع و اولین تماس هر مورد پیگیری؛ مبنای ثابتِ سهمیهٔ روزانه."""
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='+')
+    term = models.ForeignKey('class_management.Term', on_delete=models.CASCADE, related_name='+')
+    kind = models.CharField(max_length=30)
+    item_id = models.PositiveIntegerField()
+    assigned_on = models.DateField()
+    contacted_on = models.DateField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['user', 'term', 'kind', 'item_id'], name='uniq_followup_quota_item')]

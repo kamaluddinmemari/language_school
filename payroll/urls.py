@@ -8,6 +8,8 @@ from .views import (
     MyAttendanceTodayView, CheckInView, CheckOutView,
     AttendanceLogListCreateView, AttendanceLogDetailView, AttendanceSummaryView, OfficeQrGenerateView, OfficeQrAttendanceView,
     OfficialHolidayListCreateView, OfficialHolidayDetailView, HolidayWorkAssignmentListCreateView, HolidayWorkAssignmentDetailView,
+    EmployeePerformanceSettingsView, EmployeePerformanceRecordListCreateView, EmployeePerformanceRecordDetailView,
+    EmployeePerformanceSummaryView, FollowupTodayQuotaView, EmployeePerformanceApplyPayslipView, EmployeePerformanceRecalculateView,
 )
 
 urlpatterns = [
@@ -42,4 +44,12 @@ urlpatterns = [
     path('official-holidays/<int:pk>/', OfficialHolidayDetailView.as_view(), name='official_holiday_detail'),
     path('holiday-work-assignments/', HolidayWorkAssignmentListCreateView.as_view(), name='holiday_work_assignment_list'),
     path('holiday-work-assignments/<int:pk>/', HolidayWorkAssignmentDetailView.as_view(), name='holiday_work_assignment_detail'),
+
+    path('employee-performance/settings/', EmployeePerformanceSettingsView.as_view(), name='employee_performance_settings'),
+    path('employee-performance/records/', EmployeePerformanceRecordListCreateView.as_view(), name='employee_performance_records'),
+    path('employee-performance/records/<int:pk>/', EmployeePerformanceRecordDetailView.as_view(), name='employee_performance_record_detail'),
+    path('employee-performance/recalculate/', EmployeePerformanceRecalculateView.as_view(), name='employee_performance_recalculate'),
+    path('employee-performance/today-quota/', FollowupTodayQuotaView.as_view(), name='followup_today_quota'),
+    path('employee-performance/summary/', EmployeePerformanceSummaryView.as_view(), name='employee_performance_summary'),
+    path('employee-performance/records/<int:pk>/apply-payslip/', EmployeePerformanceApplyPayslipView.as_view(), name='employee_performance_apply_payslip'),
 ]

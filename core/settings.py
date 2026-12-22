@@ -94,6 +94,12 @@ DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
         'NAME': BASE_DIR / 'db.sqlite3',
+        # جلوگیری از خطای «database is locked» با چند کاربر همزمان
+        'OPTIONS': {
+            'timeout': 30,                     # تا ۳۰ ثانیه منتظر آزاد شدن قفل بماند
+            'transaction_mode': 'IMMEDIATE',
+            'init_command': 'PRAGMA journal_mode=WAL;',  # خواندن و نوشتن همزمان
+        },
     }
 }
 
