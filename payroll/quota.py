@@ -19,11 +19,12 @@ KINDS = {
     'waiting-list': 'لیست انتظار', 'unregistered': 'ثبت‌نام‌نشده‌ها', 'debtors': 'بدهکاران',
     'consecutive-dropouts': 'ریزشی‌ها', 'class-survey': 'نظرسنجی کلاس‌ها',
     'missed-exam': 'امتحان‌نداده‌ها', 'weak-students': 'دانش‌آموزان ضعیف',
+    'level-test-unregistered': 'تعیین‌سطحی‌های ثبت‌نام‌نکرده',
 }
 GROUPS = {
     'progress': ('waiting-list', 'class-survey', 'missed-exam', 'weak-students'),
     'dropout': ('consecutive-dropouts',),
-    'unreg': ('unregistered', 'debtors'),
+    'unreg': ('unregistered', 'debtors', 'level-test-unregistered'),
 }
 FORMULA = ('سهم هر روز = ارجاع‌های باقی‌مانده × ساعت کار آن روز ÷ ساعت کار روزهای باقی‌مانده تا ددلاین '
            '(شیفت صبح ۳ و عصر ۵ ساعت). امتیاز = تماس‌های انجام‌شده (هر روز حداکثر به اندازهٔ سهم) ÷ مجموع سهم‌ها. '
@@ -56,7 +57,10 @@ def _raw_items(user, term):
         owners = [getattr(row, n + '_id', None) for n in names]
         return all(o is None for o in owners) or user.id in owners
 
-    for r in NewLead.objects.filter(assigned_to=user).exclude(status=NewLead.Status.CANCELLED).prefetch_related('followups'):
+    for r in NewLead.objects.filter(assigned_to=user, term=term, lt_listed_at__isnull=False).prefetch_related('followups'):
+        call = first([f.followed_up_at for f in r.followups.all() if f.followed_up_by_id == user.id])
+        out['level-test-unregistered', r.id] = (_local(r.lt_listed_at), call, call is None and r.status != 'pending')
+    for r in NewLead.objects.filter(assigned_to=user, lt_listed_at__isnull=True).exclude(status=NewLead.Status.CANCELLED).prefetch_related('followups'):
         calls = [f.followed_up_at for f in r.followups.all() if f.followed_up_by_id == user.id]
         calls = calls or [r.followup1_at, r.followup2_at]
         out['waiting-list', r.id] = (_local(getattr(r, 'created_at', None)), first(calls), False)
@@ -193,6 +197,29 @@ def _paused(term):
     return {p.followup_type: _local(p.paused_at) for p in EmployeeFollowupPause.objects.filter(term=term)}
 
 
+def covered_ahead(left_start, today_quota_count, done, deadline, shifts, today):
+    """مازادِ انجام‌شدهٔ امروز، سهمیهٔ کدام روزهای بعد را پوشش داده است."""
+    surplus = done - today_quota_count
+    remaining = left_start - today_quota_count
+    day, full, partial = today + dt.timedelta(days=1), [], None
+    while surplus > 0 and remaining > 0 and day <= deadline:
+        hours = shifts.info(day)[0]
+        if hours > 0:
+            ahead, d = 0.0, day
+            while d <= deadline:
+                ahead += shifts.info(d)[0]
+                d += dt.timedelta(days=1)
+            share = min(remaining, math.ceil(remaining * hours / ahead - 1e-9))
+            if surplus >= share:
+                full.append(jalali(day))
+            else:
+                partial = {'date': jalali(day), 'done': surplus, 'quota': share}
+            surplus -= share
+            remaining -= share
+        day += dt.timedelta(days=1)
+    return full, partial
+
+
 def today_quota(users, term, settings_obj, today):
     """سهمیهٔ امروز هر عنوان: {kind: {quota, done, employees: [...]}}"""
     out = {}
@@ -211,6 +238,7 @@ def today_quota(users, term, settings_obj, today):
             left = sum(1 for i in rows if not i.contacted_on)
             done = sum(1 for i in rows if i.contacted_on == today)
             quota, note = 0, ''
+            ahead_full, ahead_partial = [], None
             window = windows.get(kind)
             if kind in paused:
                 note = 'موقتاً غیرفعال است'
@@ -225,11 +253,15 @@ def today_quota(users, term, settings_obj, today):
             else:
                 line = [r for r in plan(items, kind, window, shifts, today, today) if r['date'] == today]
                 quota = line[0]['quota'] if line else 0
+                if line and line[0]['done'] > quota:
+                    ahead_full, ahead_partial = covered_ahead(line[0]['remaining'], quota, line[0]['done'], window[1], shifts, today)
             entry = out.setdefault(kind, {'quota': 0, 'done': 0, 'employees': []})
             entry['quota'] += quota
             entry['done'] += done
             entry['employees'].append({'id': user.id, 'name': user.get_full_name() or user.username, 'quota': quota,
-                                       'done': done, 'left': left, 'shift': shift, 'note': note})
+                                       'done': done, 'left': left, 'shift': shift, 'note': note,
+                                       'met': quota > 0 and done >= quota,
+                                       'ahead_days': ahead_full, 'ahead_partial': ahead_partial})
     return out
 
 

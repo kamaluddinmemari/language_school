@@ -240,6 +240,8 @@ class NewLead(models.Model):
         'level_tests.LevelTest', on_delete=models.SET_NULL, null=True, blank=True, related_name='new_leads',
         help_text='آزمون تعیین‌سطحی که خودکار برای این سرنخ ساخته شده',
     )
+    # پر بودن یعنی «تعیین سطح شده و ثبت‌نام نکرده» و در پیگیری جداگانه‌اش حساب می‌شود
+    lt_listed_at = models.DateTimeField(null=True, blank=True)
 
     created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     created_at = models.DateTimeField(auto_now_add=True)
@@ -357,6 +359,9 @@ class UnregisteredStudent(models.Model):
     )
     not_coming = models.BooleanField(default=False, help_text='علامت‌گذاری شده که فرد کلاً نمی‌آید')
     contacted = models.BooleanField(default=False, help_text='برای این فرد تماس گرفته شده است')
+    no_answer = models.BooleanField(default=False)  # «فرد جواب نداد»
+    last_change_at = models.DateTimeField(null=True, blank=True)
+    last_change_text = models.CharField(max_length=255, blank=True, default='')  # همگام‌سازی/جابه‌جایی/اپ
     respondent = models.CharField(max_length=10, blank=True, default='', choices=[('self', 'خود فرد'), ('father', 'پدر'), ('mother', 'مادر')], help_text='فرد پاسخ‌گو در تماس')
     respondent = models.CharField(max_length=10, blank=True, default='', choices=[('self', 'خود فرد'), ('father', 'پدر'), ('mother', 'مادر')], help_text='فرد پاسخ‌گو در تماس')
     registered_at = models.DateTimeField(null=True, blank=True)
@@ -448,6 +453,10 @@ class UnregisteredStudent(models.Model):
     @property
     def moved_at_jalali(self):
         return _jalali(self.moved_at)
+
+    @property
+    def last_change_at_jalali(self):
+        return _jalali(self.last_change_at)
 
     @property
     def followup_count(self):
@@ -700,6 +709,7 @@ class EmployeeFollowupDeadlineRule(models.Model):
         LIBRARY = 'library', 'پیگیری کتابخانه'
         WEAK_STUDENTS = 'weak-students', 'اخذ لیست دانش‌آموزان ضعیف'
         MISSED_EXAM = 'missed-exam', 'پیگیری دانش‌آموزانی که امتحان نداده‌اند'
+        LEVEL_TEST = 'level-test-unregistered', 'پیگیری افراد تعیین سطح شده و ثبت‌نام نکرده'
 
     term = models.ForeignKey(
         'class_management.Term', on_delete=models.CASCADE,

@@ -884,8 +884,8 @@ class ClassSlotDetailView(generics.RetrieveUpdateDestroyAPIView):
 
         obj = self.get_object()
 
-        # خواسته: تا وقتی کلاس دانش‌آموز ثبت‌نام‌شده دارد، اجازه‌ی حذف داده نمی‌شود
-        enrolled_count = obj.enrollments.count()
+        # فقط ثبت‌نام قطعی مانع حذف است؛ افرادِ در انتظار ثبت‌نام نباید کلاس را اشغال‌شده کنند.
+        enrolled_count = obj.enrollments.filter(payment_verified=True).count()
         if enrolled_count:
             return Response(
                 {'error': f'این کلاس {enrolled_count} دانش‌آموز ثبت‌نام‌شده دارد — تا زمانی که دانش‌آموز(ها) از کلاس حذف یا مسترد نشوند، امکان حذف این کلاس وجود ندارد'},
@@ -944,6 +944,9 @@ class SwapClassLocationView(APIView):
                     return Response({'error': 'کلاس مقصد باید متعلق به همان ترم کلاس مبدا باشد'}, status=status.HTTP_400_BAD_REQUEST)
                 if source.number < 1 or source.number > _max_room_number() or target.number < 1 or target.number > _max_room_number():
                     return Response({'error': 'شمارهٔ محل هر دو کلاس باید بین ۱ تا ۱۱ باشد'}, status=status.HTTP_400_BAD_REQUEST)
+                kinds = {_thu_odd_kind(source.day_type, source.time_slot), _thu_odd_kind(target.day_type, target.time_slot)}
+                if kinds == {'thu', 'odd'}:
+                    return Response({'error': 'جابجایی ممکن نیست: این کلاس با کلاس یک روز در هفته تداخل دارد'}, status=status.HTTP_400_BAD_REQUEST)
                 # قاعدهٔ تداخل محل پنجشنبه‌عصر ↔ فرد 15:45: محل جدید هیچ‌کدام از دو کلاس نباید با کلاس نوع مقابل هم‌اتاق شود
                 skip_ids = [source.pk, target.pk]
                 c1 = room_conflict(source.term_id, source.is_online, source.day_type, source.schedule_days, source.time_slot, target.number, skip_ids)
@@ -6628,6 +6631,7 @@ class RosterNotInClassView(APIView):
         ).exclude(followup_category=UnregisteredStudent.FollowupCategory.WAITING).first()
         if _top:
             return Response({'error': f'⚠ «{student.first_name} {student.last_name}» از قبل در لیست پیگیری است؛ ثبت دوباره انجام نشد', 'id': _top.id, 'already': True, 'duplicate_in_top': True}, status=status.HTTP_409_CONFLICT)
+        from leads.followup_sync import mark_moved, pull_from_dropout
         try:
             with transaction.atomic():
                 item = UnregisteredStudent.objects.create(
@@ -6640,6 +6644,8 @@ class RosterNotInClassView(APIView):
                 )
         except IntegrityError:
             return Response({'error': 'این فرد قبلاً با همین مشخصات در ثبت‌نام‌نشده‌های این ترم ثبت شده است'}, status=status.HTTP_409_CONFLICT)
+        if not pull_from_dropout(item, request.user):
+            mark_moved(item, 'انتقال از اپ (حضور و غیاب)', request.user)
         return Response({'message': 'به ثبت‌نام‌نشده‌ها منتقل شد', 'id': item.id, 'already': False}, status=status.HTTP_201_CREATED)
 
 
@@ -6732,6 +6738,9 @@ class RosterFollowupTransferView(APIView):
                         if FOLLOWUP_NOT_IN_CLASS_NOTE not in (existing.row_description or ''):
                             existing.row_description = f'{existing.row_description}\n{note}'.strip()
                     existing.save()
+                    from leads.followup_sync import mark_moved, pull_from_dropout
+                    if not pull_from_dropout(existing, request.user):
+                        mark_moved(existing, 'انتقال از اپ (حضور و غیاب)', request.user)
                     if mode == 'never_came' and not already:
                         push_alert('never_came', full_name, message, existing, request.user)
                     return Response({'message': message, 'id': existing.id, 'already': already, 'mode': mode})
@@ -6751,6 +6760,9 @@ class RosterFollowupTransferView(APIView):
                     push_alert('never_came', full_name, message, item, request.user)
         except IntegrityError:
             return Response({'error': 'این فرد قبلاً با همین مشخصات در ثبت‌نام‌نشده‌های این ترم ثبت شده است'}, status=status.HTTP_409_CONFLICT)
+        from leads.followup_sync import mark_moved, pull_from_dropout
+        if not pull_from_dropout(item, request.user):
+            mark_moved(item, 'انتقال از اپ (حضور و غیاب)', request.user)
         return Response({'message': message, 'id': item.id, 'already': False, 'mode': mode}, status=status.HTTP_201_CREATED)
 
 
@@ -7566,8 +7578,10 @@ class BulkClassSlotActionView(APIView):
             return Response({'message': f'استاد {cleared} کلاس حذف شد و این کلاس‌ها بدون استاد شدند', 'cleared_count': cleared, 'matched_count': match_count})
 
         if action == 'delete':
-            # خواسته: کلاسی که دانش‌آموز ثبت‌نام‌شده دارد حذف نمی‌شود، تا وقتی همه‌ی افراد مسترد یا حذف شوند
-            blocked = [s for s in qs.annotate(enr_total=Count('enrollments')).filter(enr_total__gt=0)]
+            # فقط افرادِ ثبت‌نام قطعی‌شده مانع حذف‌اند؛ رکوردهای در انتظار ثبت‌نام با حذف کلاس حذف می‌شوند.
+            blocked = [s for s in qs.annotate(
+                enr_total=Count('enrollments', filter=Q(enrollments__payment_verified=True))
+            ).filter(enr_total__gt=0)]
             if blocked:
                 names = '، '.join(f'کلاس {b.number} ({b.enr_total} نفر)' for b in blocked[:10])
                 more = f' و {len(blocked) - 10} کلاس دیگر' if len(blocked) > 10 else ''

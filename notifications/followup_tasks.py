@@ -62,7 +62,7 @@ def _desired():
         if key not in rules or not rule.is_recurring:
             rules[key] = rule
     groups = []  # (نوع، ترم یا None، {کارمند: تعداد})
-    groups.append((kinds.WAITING_LIST, None, _counts(NewLead.objects.exclude(status=NewLead.Status.CANCELLED))))
+    groups.append((kinds.WAITING_LIST, None, _counts(NewLead.objects.filter(lt_listed_at__isnull=True).exclude(status=NewLead.Status.CANCELLED))))
     for term in terms:
         groups += [
             (kinds.UNREGISTERED, term, _counts(UnregisteredStudent.objects.filter(term_id=term.pk).exclude(status=UnregisteredStudent.Status.REGISTERED))),
@@ -71,6 +71,7 @@ def _desired():
                 national_code__in=registered_national_codes(term.pk)))),
             (kinds.CLASS_SURVEY, term, _counts(ClassSurveyResponse.objects.filter(survey_list__term_id=term.pk))),
             (kinds.MISSED_EXAM, term, _counts(MissedExamFollowup.objects.filter(term_id=term.pk))),
+            (kinds.LEVEL_TEST, term, _counts(NewLead.objects.filter(lt_listed_at__isnull=False, term_id=term.pk, status=NewLead.Status.PENDING))),
         ]
         rule = rules.get((term.pk, kinds.GRADUATE_INFORMATION))
         groups.append((kinds.GRADUATE_INFORMATION, term, {user.pk: 0 for user in rule.assigned_employees.all()} if rule else {}))

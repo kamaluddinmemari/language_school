@@ -37,6 +37,14 @@ class NewLeadFollowupSerializer(serializers.ModelSerializer):
 
 
 class NewLeadSerializer(serializers.ModelSerializer):
+    level_test_followup_label = serializers.SerializerMethodField()
+
+    def get_level_test_followup_label(self, obj):
+        if not obj.lt_listed_at or not obj.level_test or obj.status == 'registered':
+            return ''
+        from .level_test_followup import payload
+        return payload(obj)['label']
+
     followups = NewLeadFollowupSerializer(many=True, read_only=True)
     status_display = serializers.CharField(source='get_status_display', read_only=True)
     created_at_jalali = serializers.ReadOnlyField()
@@ -117,7 +125,7 @@ class NewLeadSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = NewLead
-        fields = [
+        fields = ['level_test_followup_label', 
             'id', 'first_name', 'last_name', 'father_name', 'national_code', 'birth_date', 'birth_date_jalali', 'age', 'phone',
             'requested_level', 'gender', 'assigned_to', 'assigned_to_name',
             'status', 'status_display', 'term', 'term_title',
@@ -672,7 +680,7 @@ class UnregisteredStudentSerializer(serializers.ModelSerializer):
         model = UnregisteredStudent
         fields = [
             'id', 'first_name', 'last_name', 'class_level', 'national_code', 'phone', 'tuition_price', 'current_tuition', 'row_description',
-            'status', 'status_display', 'followup_category', 'not_coming', 'contacted', 'registered_at', 'registered_at_jalali',
+            'status', 'status_display', 'followup_category', 'not_coming', 'contacted', 'no_answer', 'last_change_text', 'last_change_at_jalali', 'registered_at', 'registered_at_jalali',
             'followup_count', 'last_followup_at_jalali', 'latest_level', 'suggested_level', 'followups', 'respondent', 'respondent',
             'submitted_by_name', 'term', 'term_title', 'claims_registered', 'claim_reviewed',
             'is_dropout', 'dropout_from_term', 'dropout_from_term_title',
@@ -681,7 +689,7 @@ class UnregisteredStudentSerializer(serializers.ModelSerializer):
             'class_slot', 'class_slot_number', 'class_slot_level', 'class_slot_day', 'class_slot_time', 'class_slot_teacher', 'class_status', 'class_status_text', 'class_true_text',
             'created_at', 'created_at_jalali', 'updated_at', 'move_direction', 'moved_at', 'moved_at_jalali',
         ]
-        read_only_fields = ['status', 'registered_at', 'created_at', 'updated_at', 'is_dropout', 'dropout_from_term', 'is_misplaced', 'misplaced_from_slot', 'attendance_transfer', 'relocation_note', 'move_direction', 'moved_at']
+        read_only_fields = ['status', 'registered_at', 'created_at', 'updated_at', 'is_dropout', 'dropout_from_term', 'is_misplaced', 'misplaced_from_slot', 'attendance_transfer', 'relocation_note', 'move_direction', 'moved_at', 'no_answer', 'last_change_text']
 
     def get_submitted_by_name(self, obj):
         if not obj.submitted_by:

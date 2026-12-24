@@ -38,6 +38,20 @@ def get_dropout_reference(term=None, auto_select=True):
     return DropoutExtractReference.objects.select_related('saved_list', 'term').get(pk=ref.pk)
 
 
+def registered_total(saved, rows):
+    """تعداد ثبت‌نام‌قطعی‌های یک لیست؛ شامل ردیف‌های بدون کد ملی ده‌رقمی که در reference_rows نمی‌آیند."""
+    from .carryover import list_registration_status
+    statuses = list_registration_status(saved)
+    codeless = set()
+    for row in saved.rows or []:
+        if not isinstance(row, dict):
+            continue
+        code = ''.join(ch for ch in str(row.get('national_code') or row.get('key') or '') if ch.isdigit())
+        if len(code) != 10 and statuses.get(row.get('key')) == 'ثبت‌نام قطعی شد':
+            codeless.add(row.get('key'))
+    return sum(1 for row in rows if row.get('is_confirmed')) + len(codeless)
+
+
 def reference_rows(saved, term=None):
     """ردیف‌های یکتای آرشیو با وضعیت زنده در ترم مورد گزارش (پیش‌فرض: ترم خود آرشیو)."""
     target_term_id = getattr(term, 'pk', None) or getattr(term, 'id', None) or saved.term_id

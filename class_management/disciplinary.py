@@ -44,12 +44,14 @@ def _same_person(student, data):
     return bool(name and name == _full_name(data.get('first_name'), data.get('last_name')))
 
 
-def disciplinary_commitment_count(student):
+def _disciplinary_forms():
     from accounts.models import FormArchive
-    return sum(
-        1 for row in FormArchive.objects.filter(document_type='disciplinary').only('data').iterator()
-        if _same_person(student, row.data)
-    )
+    return FormArchive.objects.filter(document_type='disciplinary').only('data').iterator()
+
+
+def disciplinary_commitment_count(student, forms=None):
+    rows = _disciplinary_forms() if forms is None else forms
+    return sum(1 for row in rows if _same_person(student, row.data))
 
 
 def _confirmed(request):
@@ -63,13 +65,31 @@ def _norm_name(first, last):
     return _full_name(first, last)
 
 
-def _pending_debts(student):
-    """بدهی‌های در حال پیگیریِ این فرد (بدهکاران قبلی). ردیف‌های «منتظر ثبت‌نام»ِ انتقالی بدهی واقعی نیستند و حساب نمی‌شوند."""
+def _debt_queryset():
     from leads.models import Debtor
+    return Debtor.objects.filter(status=Debtor.Status.PENDING, awaiting_registration=False)
+
+
+def _unregistered_queryset():
+    from leads.models import UnregisteredStudent
+    return UnregisteredStudent.objects.filter(status=UnregisteredStudent.Status.TRACKING).select_related('term')
+
+
+def load_reason_data():
+    """برای بررسی چند نفر پشت سر هم: هر سه جدول فقط یک بار خوانده می‌شوند."""
+    return {
+        'forms': list(_disciplinary_forms()),
+        'debts': list(_debt_queryset()),
+        'unregistered': list(_unregistered_queryset()),
+    }
+
+
+def _pending_debts(student, debtors=None):
+    """بدهی‌های در حال پیگیریِ این فرد (بدهکاران قبلی). ردیف‌های «منتظر ثبت‌نام»ِ انتقالی بدهی واقعی نیستند و حساب نمی‌شوند."""
     name = _norm_name(student.first_name, student.last_name)
     phone = _phone(student.phone)
     rows = []
-    for debtor in Debtor.objects.filter(status=Debtor.Status.PENDING, awaiting_registration=False).iterator():
+    for debtor in (_debt_queryset().iterator() if debtors is None else debtors):
         if debtor.student_id:
             matched = debtor.student_id == student.id
         else:
@@ -82,14 +102,13 @@ def _pending_debts(student):
     return rows
 
 
-def _tracking_unregistered(student):
+def _tracking_unregistered(student, items=None):
     """ردیف‌های «ثبت‌نام‌نشده‌ها» (در حال پیگیری) که مربوط به این فرد است."""
-    from leads.models import UnregisteredStudent
     name = _norm_name(student.first_name, student.last_name)
     code = _digits(student.national_code)
     phone = _phone(student.phone)
     rows = []
-    for item in UnregisteredStudent.objects.filter(status=UnregisteredStudent.Status.TRACKING).select_related('term').iterator():
+    for item in (_unregistered_queryset().iterator() if items is None else items):
         item_code, item_phone = _digits(item.national_code), _phone(item.phone)
         if code and item_code:
             matched = code == item_code
@@ -102,21 +121,22 @@ def _tracking_unregistered(student):
     return rows
 
 
-def person_reasons(student, skip_debtor=False, skip_unregistered=False, skip_disciplinary=False):
+def person_reasons(student, skip_debtor=False, skip_unregistered=False, skip_disciplinary=False, preloaded=None):
     """دلایل هشدار برای یک فرد (آبجکت دارای first_name/last_name/national_code/phone و id)."""
+    data = preloaded or {}
     reasons = []
     count = 0
     if not skip_disciplinary:
-        count = disciplinary_commitment_count(student)
+        count = disciplinary_commitment_count(student, data.get('forms'))
         if count >= DISCIPLINARY_WARNING_THRESHOLD:
             reasons.append({'type': 'disciplinary', 'text': f'{count} تعهدنامه انضباطی دارد'})
     if not skip_debtor:
-        debts = _pending_debts(student)
+        debts = _pending_debts(student, data.get('debts'))
         if debts:
             total = sum(int(d.debt_amount or 0) for d in debts)
             reasons.append({'type': 'debtor', 'text': 'بدهکار از قبل است' + (f' (مبلغ بدهی: {total:,} تومان)' if total else '')})
     if not skip_unregistered:
-        tracked = _tracking_unregistered(student)
+        tracked = _tracking_unregistered(student, data.get('unregistered'))
         if tracked:
             terms = '، '.join(sorted({item.term.title for item in tracked if item.term_id}))
             reasons.append({'type': 'unregistered', 'text': 'جزو لیست ثبت‌نام‌نشده‌ها است' + (f' ({terms})' if terms else '')})

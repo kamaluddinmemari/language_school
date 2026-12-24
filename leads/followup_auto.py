@@ -111,7 +111,7 @@ def _split_rows(qs, employees):
     counts = {u.id: 0 for u in employees}
     for index, pk in enumerate(qs.values_list('pk', flat=True).order_by('pk')):
         target = employees[index % len(employees)]
-        type(qs.model).objects.filter(pk=pk, assigned_to__isnull=True).update(assigned_to=target)
+        qs.model.objects.filter(pk=pk, assigned_to__isnull=True).update(assigned_to=target)
         counts[target.id] += 1
     return counts
 
@@ -119,11 +119,14 @@ def _split_rows(qs, employees):
 def _unassigned_rows(followup_type, term_id):
     from .models import NewLead, UnregisteredStudent, Debtor
     if followup_type == 'waiting-list':
-        return NewLead.objects.filter(assigned_to__isnull=True, status=NewLead.Status.PENDING)
+        return NewLead.objects.filter(assigned_to__isnull=True, status=NewLead.Status.PENDING, lt_listed_at__isnull=True)
+    if followup_type == 'level-test-unregistered':
+        return NewLead.objects.filter(term_id=term_id, lt_listed_at__isnull=False, assigned_to__isnull=True, status=NewLead.Status.PENDING)
     if followup_type == 'unregistered':
         return UnregisteredStudent.objects.filter(term_id=term_id, assigned_to__isnull=True).exclude(status=UnregisteredStudent.Status.REGISTERED)
     if followup_type == 'debtors':
-        return Debtor.objects.filter(term_id=term_id, assigned_to__isnull=True, status=Debtor.Status.PENDING)
+        from .views import _debtors_up_to_q  # از ابتدا تا همین ترم
+        return Debtor.objects.filter(_debtors_up_to_q(term_id), assigned_to__isnull=True, status=Debtor.Status.PENDING, awaiting_registration=False)
     return None  # بقیهٔ عنوان‌ها ارجاع ردیفی را از صفحهٔ خودشان انجام می‌دهند
 
 
@@ -147,12 +150,23 @@ def auto_assign_due_followups():
             continue  # قبلاً برای همین ترم/عنوان تخصیص خودکار ساخته شده (حتی اگر بعداً ویرایش شده باشد)
         if rule.pk and rule.assigned_employees.exists():
             continue
+        if ftype == 'level-test-unregistered':
+            from .level_test_followup import sync_level_test_leads
+            sync_level_test_leads()
         rows = _unassigned_rows(ftype, rule.term_id)
         from .views import _followup_querysets
         already = _followup_querysets(rule.term_id).get(ftype)
         if ftype == 'waiting-list':  # فقط افراد هنوز در انتظار؛ ارجاع‌های قدیمیِ ثبت‌نام‌شده‌ها مانع نیست
             from .models import NewLead
-            already = (NewLead.objects.filter(assigned_to__isnull=False, status=NewLead.Status.PENDING),)
+            already = (NewLead.objects.filter(assigned_to__isnull=False, status=NewLead.Status.PENDING, lt_listed_at__isnull=True),)
+        if ftype == 'unregistered':  # ارجاعِ به‌ارث‌رسیده از ریزشی، «تخصیص دستی» حساب نمی‌شود
+            from .followup_sync import dropout_assignee_lookup
+            lookup = dropout_assignee_lookup(rule.term_id)
+            inherited = [r.pk for r in already[0]
+                         if lookup((r.national_code, r.phone, f'{r.first_name} {r.last_name}')) == r.assigned_to_id]
+            already = (already[0].exclude(pk__in=inherited),)
+        if ftype == 'debtors':  # ارجاع‌های ماندهٔ ترم‌های قبل مانع تخصیص خودکار این ترم نیست
+            already = (already[0].filter(term_id=rule.term_id),)
         if already is not None and already[0].exists():
             continue  # ردیفی از قبل به کسی ارجاع داده شده؛ تخصیص دستی انجام شده است
         with transaction.atomic():

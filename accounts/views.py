@@ -916,7 +916,7 @@ class StudentStatusCheckView(APIView):
         if request.user.role not in {'admin', 'office', 'employee', 'evaluator'}:
             return Response({'error': 'دسترسی ندارید'}, status=status.HTTP_403_FORBIDDEN)
         from django.db.models import Q
-        from class_management.disciplinary import person_reasons, pseudo_person
+        from class_management.disciplinary import load_reason_data, person_reasons, pseudo_person
         from leads.models import Debtor, UnregisteredStudent
         raw = ' '.join(str(request.query_params.get('q', '')).translate(str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789')).split())
         if len(raw) < 2:
@@ -1059,28 +1059,32 @@ class StudentStatusCheckView(APIView):
                 if previous_term and term_id == previous_term.id:
                     previous_missed_exam_by_student[owner_id] = history_item
             # رتبه‌بندی سراسری تعداد آزمون‌های ثبت‌شده به‌عنوان انجام‌نشده؛ فقط ۱۵ رتبهٔ اول به وضعیت دانش‌آموز افزوده می‌شوند.
-            student_id_by_code = {
-                str(code or '').strip(): sid
-                for sid, code in User.objects.filter(role='student').values_list('id', 'national_code')
-                if str(code or '').strip()
-            }
-            totals = {}
-            for missed_row in MissedExamFollowup.objects.values('student_id', 'national_code', 'exam_types', 'exam_type', 'term_id').iterator():
-                owner_id = missed_row['student_id'] or student_id_by_code.get(str(missed_row['national_code'] or '').strip())
-                if not owner_id:
-                    continue
-                exams = missed_row['exam_types'] or ([missed_row['exam_type']] if missed_row['exam_type'] else [])
-                aggregate = totals.setdefault(owner_id, {'missed_exams': set(), 'terms': set()})
-                term_id = missed_row['term_id']
-                aggregate['missed_exams'].update((term_id, exam) for exam in exams)
-                if not exams:
-                    aggregate['missed_exams'].add((term_id, '__unknown__'))
-                aggregate['terms'].add(term_id)
-            top_students = sorted(totals.items(), key=lambda item: (-len(item[1]['missed_exams']), -len(item[1]['terms']), item[0]))[:15]
-            missed_exam_top15_by_student = {
-                student_id: {'rank': rank, 'missed_exam_count': len(values['missed_exams']), 'term_count': len(values['terms'])}
-                for rank, (student_id, values) in enumerate(top_students, start=1)
-            }
+            from django.core.cache import cache
+            missed_exam_top15_by_student = cache.get('student-status:missed-top15')
+            if missed_exam_top15_by_student is None:
+                student_id_by_code = {
+                    str(code or '').strip(): sid
+                    for sid, code in User.objects.filter(role='student').values_list('id', 'national_code')
+                    if str(code or '').strip()
+                }
+                totals = {}
+                for missed_row in MissedExamFollowup.objects.values('student_id', 'national_code', 'exam_types', 'exam_type', 'term_id').iterator():
+                    owner_id = missed_row['student_id'] or student_id_by_code.get(str(missed_row['national_code'] or '').strip())
+                    if not owner_id:
+                        continue
+                    exams = missed_row['exam_types'] or ([missed_row['exam_type']] if missed_row['exam_type'] else [])
+                    aggregate = totals.setdefault(owner_id, {'missed_exams': set(), 'terms': set()})
+                    term_id = missed_row['term_id']
+                    aggregate['missed_exams'].update((term_id, exam) for exam in exams)
+                    if not exams:
+                        aggregate['missed_exams'].add((term_id, '__unknown__'))
+                    aggregate['terms'].add(term_id)
+                top_students = sorted(totals.items(), key=lambda item: (-len(item[1]['missed_exams']), -len(item[1]['terms']), item[0]))[:15]
+                missed_exam_top15_by_student = {
+                    student_id: {'rank': rank, 'missed_exam_count': len(values['missed_exams']), 'term_count': len(values['terms'])}
+                    for rank, (student_id, values) in enumerate(top_students, start=1)
+                }
+                cache.set('student-status:missed-top15', missed_exam_top15_by_student, 120)
         ever_enrolled_student_ids = set(ClassSlotEnrollment.objects.filter(student_id__in=student_ids).values_list('student_id', flat=True).distinct()) if student_ids else set()
         if term and student_ids:
             enrollments = ClassSlotEnrollment.objects.filter(
@@ -1279,10 +1283,31 @@ class StudentStatusCheckView(APIView):
             import logging
             logging.getLogger(__name__).exception('weak student lookup failed')
 
+        last_registration = {}
+        try:
+            from class_management.models import ClassSlotEnrollment
+            import jdatetime
+            ids = [e['person'].id for e in people.values() if getattr(e['person'], 'role', None) == 'student']
+            rows = (ClassSlotEnrollment.objects.filter(student_id__in=ids, payment_verified=True)
+                    .exclude(is_carryover=True, carryover_confirmed=False)
+                    .select_related('class_slot__term').order_by('class_slot__term__start_date', 'created_at', 'id'))
+            for row in rows:  # آخرین ردیف هر دانش‌آموز می‌ماند
+                term = row.class_slot.term
+                when = timezone.localtime(row.carryover_confirmed_at or row.created_at)
+                last_registration[row.student_id] = {
+                    'term_title': term.title if term else '',
+                    'date_jalali': jdatetime.date.fromgregorian(date=when.date()).strftime('%Y/%m/%d'),
+                }
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception('last registration lookup failed')
+
         results = []
+        reason_data = load_reason_data() if people else None
+        can_register = can_edit_menu(request.user, 'followups')
         for entry in list(people.values())[:self.MAX_RESULTS]:
             person = entry['person']
-            reasons, disciplinary_count = person_reasons(person)
+            reasons, disciplinary_count = person_reasons(person, preloaded=reason_data)
             is_student = getattr(person, 'role', None) == 'student'
             student_id = getattr(person, 'id', None)
             results.append({
@@ -1291,8 +1316,9 @@ class StudentStatusCheckView(APIView):
                 'missed_exam_history': missed_exam_history_by_student.get(student_id, []) if is_student else [],
                 'missed_exam_top15': missed_exam_top15_by_student.get(student_id) if is_student else None,
                 'weak_student': weak_by_student.get(student_id) if is_student else None,
+                'last_registration': last_registration.get(student_id) if is_student else None,
                 'has_ever_enrolled': student_id in ever_enrolled_student_ids if is_student else False,
-                'can_register_unregistered': can_edit_menu(request.user, 'followups'),
+                'can_register_unregistered': can_register,
                 'unregistered_records': [
                     {'id': item.id, 'term_id': item.term_id, 'term_title': item.term.title if item.term else '', 'level': item.class_level, 'gender': item.gender or ''}
                     for item in entry.get('unregistered_records', [])

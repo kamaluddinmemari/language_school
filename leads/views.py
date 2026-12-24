@@ -180,6 +180,9 @@ class NewLeadListView(generics.ListCreateAPIView):
     def get_queryset(self):
         if not can_edit_menu(self.request.user, "new-leads"):
             return NewLead.objects.none()
+        if self.request.method == 'GET':
+            from .level_test_followup import sync_level_test_leads
+            sync_level_test_leads()
         qs = NewLead.objects.all().select_related('assigned_to', 'term').prefetch_related('followups__followed_up_by')
         term_id = self.request.query_params.get('term_id')
         if term_id:
@@ -471,6 +474,9 @@ class UnregisteredStudentListView(generics.ListCreateAPIView):
             waiting_existing.category_before_move = ''
             waiting_existing.move_direction, waiting_existing.moved_at = 'up', timezone.now()
             waiting_existing.save()
+            from .followup_sync import mark_moved, pull_from_dropout
+            if not pull_from_dropout(waiting_existing, request.user):
+                mark_moved(waiting_existing, 'انتقال دستی از لیست پایین به بالا', request.user)
             return Response(self.get_serializer(waiting_existing).data, status=status.HTTP_201_CREATED)
         if exact_person.exists():
             # فردی که قبلاً «کلاً نیامده» گزارش شده بود و حالا در کلاس دیگری ثبت شد: همان ردیف پیگیری به‌روز می‌شود
@@ -537,6 +543,9 @@ def _propagate_not_coming(record):
     for other in Debtor.objects.filter(term=record.term).exclude(pk=record.pk if isinstance(record, Debtor) else None).exclude(not_coming=value):
         if _same_person(other, record):
             Debtor.objects.filter(pk=other.pk).update(not_coming=value)
+    if isinstance(record, UnregisteredStudent):
+        from .followup_sync import sync_from_unregistered
+        sync_from_unregistered(record, None)
 
 
 class UnregisteredStudentDetailView(generics.RetrieveUpdateDestroyAPIView):
@@ -564,6 +573,15 @@ class UnregisteredStudentDetailView(generics.RetrieveUpdateDestroyAPIView):
         response = super().update(request, *args, **kwargs)
         if 'not_coming' in request.data and response.status_code < 300:
             _propagate_not_coming(self.get_object())
+        if ('not_coming' in request.data or 'contacted' in request.data) and response.status_code < 300:
+            from .followup_sync import sync_from_unregistered
+            changed = self.get_object()
+            if 'contacted' in request.data and not changed.contacted:
+                changed.no_answer = False
+            changed.last_change_at, changed.last_change_text = None, ''
+            changed.save(update_fields=['no_answer', 'last_change_at', 'last_change_text', 'updated_at'])
+            sync_from_unregistered(changed, request.user)
+            response.data = self.get_serializer(changed).data
         if going_down and response.status_code < 300:
             # برچسب ردیف همراهش به لیست پایین می‌رود (و با برگشت به بالا دوباره برمی‌گردد)
             UnregisteredStudent.objects.filter(pk=kwargs.get('pk')).update(
@@ -593,9 +611,13 @@ class UnregisteredStudentFollowupView(APIView):
         UnregisteredStudentFollowup.objects.create(
             student=student, followed_up_by=request.user, note=request.data.get('note', '')
         )
-        if not student.contacted:
-            student.contacted = True
-            student.save(update_fields=['contacted', 'updated_at'])
+        note = str(request.data.get('note') or '')
+        no_answer = any(t in note for t in ('جواب نداد', 'پاسخگو نبود', 'جوابگو نبود'))
+        student.contacted, student.no_answer = not no_answer, no_answer
+        student.last_change_at, student.last_change_text = None, ''
+        student.save(update_fields=['contacted', 'no_answer', 'last_change_at', 'last_change_text', 'updated_at'])
+        from .followup_sync import sync_from_unregistered
+        sync_from_unregistered(student, request.user)
         return Response(UnregisteredStudentSerializer(student).data, status=status.HTTP_201_CREATED)
 
 
@@ -1180,7 +1202,9 @@ class DebtorListView(generics.ListCreateAPIView):
                 term = Term.objects.get(pk=int(term_id))
             except (Term.DoesNotExist, ValueError, TypeError):
                 return qs.none()
-            if str(self.request.query_params.get('archive') or '').lower() in ('1', 'true', 'yes'):
+            if self.request.query_params.get('up_to_term') == '1':
+                qs = qs.filter(_debtors_up_to_q(term.pk))
+            elif str(self.request.query_params.get('archive') or '').lower() in ('1', 'true', 'yes'):
                 qs = qs.filter(term_id=term_id)
             else:
                 # بدهکاران ترم‌های قبل در آرشیو باقی می‌مانند و نباید در
@@ -1711,7 +1735,11 @@ class DebtorStatsView(APIView):
         if not can_edit_menu(request.user, "followups"):
             return Response({'error': 'دسترسی ندارید'}, status=status.HTTP_403_FORBIDDEN)
         archive = str(request.query_params.get('archive') or '').lower() in ('1', 'true', 'yes')
-        qs = _term_scoped_stats_qs(Debtor.objects.all(), request.query_params.get('term_id'), Debtor.Status.SETTLED, archive=archive)
+        term_id = request.query_params.get('term_id')
+        if request.query_params.get('up_to_term') == '1' and str(term_id or '').isdigit():
+            qs = Debtor.objects.filter(_debtors_up_to_q(int(term_id)))
+        else:
+            qs = _term_scoped_stats_qs(Debtor.objects.all(), term_id, Debtor.Status.SETTLED, archive=archive)
         # «منتظر ثبت‌نام»های انتقالی در واقع ثبت‌نام‌نشده‌اند و در جمع بدهی‌ها نمی‌آیند
         pending_all = qs.filter(status=Debtor.Status.PENDING, awaiting_registration=False)
         pending_not_coming = pending_all.filter(not_coming=True)
@@ -1815,7 +1843,7 @@ class AutoAssignWaitingListView(APIView):
                 updated = 0
                 for code, employee_id in mapping.items():
                     records = NewLead.objects.select_for_update().filter(
-                        status=NewLead.Status.PENDING, requested_level=code,
+                        status=NewLead.Status.PENDING, lt_listed_at__isnull=True, requested_level=code,
                     ).exclude(assigned_to_id=employee_id)
                     updated += records.update(assigned_to_id=employee_id)
             return Response({'assigned': updated, 'level_assignments': mapping, 'scope': 'all_terms'})
@@ -1834,10 +1862,10 @@ class AutoAssignWaitingListView(APIView):
                 return Response({'error': 'سطح استانداردی در سامانه تعریف نشده است'}, status=status.HTTP_400_BAD_REQUEST)
             with transaction.atomic():
                 counts = {staff_id: NewLead.objects.filter(
-                    assigned_to_id=staff_id, status=NewLead.Status.PENDING,
+                    assigned_to_id=staff_id, status=NewLead.Status.PENDING, lt_listed_at__isnull=True,
                 ).count() for staff_id in staff_ids}
                 eligible = list(NewLead.objects.select_for_update().filter(
-                    status=NewLead.Status.PENDING, assigned_to__isnull=True,
+                    status=NewLead.Status.PENDING, lt_listed_at__isnull=True, assigned_to__isnull=True,
                     requested_level__in=standard_codes,
                 ).order_by('created_at', 'id'))
                 for lead in eligible:
@@ -1851,7 +1879,7 @@ class AutoAssignWaitingListView(APIView):
             # Lock the whole pending list so auto-assign/reset cannot race with another refresh.
             if reset:
                 pending = list(NewLead.objects.select_for_update().filter(
-                    status=NewLead.Status.PENDING,
+                    status=NewLead.Status.PENDING, lt_listed_at__isnull=True,
                 ).order_by('created_at', 'id'))
                 active_ids = set(active_staff.values_list('id', flat=True))
                 staff_ids = sorted({lead.assigned_to_id for lead in pending if lead.assigned_to_id in active_ids})
@@ -1864,17 +1892,17 @@ class AutoAssignWaitingListView(APIView):
             else:
                 # Keep using the currently established allocation group where possible.
                 staff_ids = list(NewLead.objects.filter(
-                    status=NewLead.Status.PENDING, assigned_to__in=active_staff,
+                    status=NewLead.Status.PENDING, lt_listed_at__isnull=True, assigned_to__in=active_staff,
                 ).order_by().values_list('assigned_to_id', flat=True).distinct())
                 if not staff_ids:
                     staff_ids = list(active_staff.order_by('id').values_list('id', flat=True))
                 else:
                     staff_ids.sort()
                 if not staff_ids:
-                    return Response({'assigned': 0, 'unassigned': NewLead.objects.filter(status=NewLead.Status.PENDING, assigned_to__isnull=True).count()})
-                counts = {staff_id: NewLead.objects.filter(assigned_to_id=staff_id, status=NewLead.Status.PENDING).count() for staff_id in staff_ids}
+                    return Response({'assigned': 0, 'unassigned': NewLead.objects.filter(status=NewLead.Status.PENDING, lt_listed_at__isnull=True, assigned_to__isnull=True).count()})
+                counts = {staff_id: NewLead.objects.filter(assigned_to_id=staff_id, status=NewLead.Status.PENDING, lt_listed_at__isnull=True).count() for staff_id in staff_ids}
                 pending = list(NewLead.objects.select_for_update().filter(
-                    status=NewLead.Status.PENDING, assigned_to__isnull=True,
+                    status=NewLead.Status.PENDING, lt_listed_at__isnull=True, assigned_to__isnull=True,
                 ).order_by('created_at', 'id'))
             if not staff_ids:
                 return Response({'assigned': 0, 'unassigned': len(pending)})
@@ -2301,7 +2329,7 @@ def _six_type_stats(term_id, who):
     from class_management.carryover import registered_national_codes
     stats = {}
 
-    waiting = NewLead.objects.filter(**who).exclude(status=NewLead.Status.CANCELLED)
+    waiting = NewLead.objects.filter(lt_listed_at__isnull=True, **who).exclude(status=NewLead.Status.CANCELLED)
     stats['waiting-list'] = (
         waiting.count(),
         waiting.filter(Q(followup1_at__isnull=False) | Q(followup2_at__isnull=False) | Q(no_response=True)).count(),
@@ -2317,16 +2345,18 @@ def _six_type_stats(term_id, who):
     )
 
     latest_debtor_note = DebtorFollowup.objects.filter(debtor_id=OuterRef('pk')).order_by('-followed_up_at', '-id').values('note')[:1]
-    debtors = Debtor.objects.filter(term_id=term_id, **who).annotate(_latest_followup_note=Subquery(latest_debtor_note))
+    debtors = Debtor.objects.filter(_all_terms_debtors_q(term_id), **who).annotate(_latest_followup_note=Subquery(latest_debtor_note))
     stats['debtors'] = (
         debtors.count(),
-        debtors.filter(followups__isnull=False).distinct().count(),
+        debtors.filter(Q(followups__isnull=False) | Q(status=Debtor.Status.SETTLED)).distinct().count(),
         debtors.exclude(status=Debtor.Status.SETTLED).filter(_note_no_answer_q('_latest_followup_note')).count(),
     )
 
-    dropout = DropoutExtractFollowUp.objects.filter(term_id=term_id, **who)
     registered_codes = registered_national_codes(term_id)
-    dropout_open = dropout.exclude(not_coming=True).exclude(national_code__in=registered_codes)
+    # ثبت‌نام قطعی از هر مسیری، فرد را از پیگیری فعال خارج می‌کند؛ رکورد ارجاع برای عدد اولیه باقی می‌ماند.
+    dropout_all = DropoutExtractFollowUp.objects.filter(term_id=term_id, **who)
+    dropout = dropout_all.exclude(national_code__in=registered_codes)
+    dropout_open = dropout.exclude(not_coming=True)
     stats['consecutive-dropouts'] = (
         dropout.count(),
         dropout.filter(Q(contacted=True) | Q(no_answer=True) | _note_no_answer_q('note')).distinct().count(),
@@ -2350,6 +2380,13 @@ def _six_type_stats(term_id, who):
         missed.filter(Q(completed=True) | Q(no_answer=True)).count(),
         missed.filter(no_answer=True).count(),
     )
+
+    tested = NewLead.objects.filter(lt_listed_at__isnull=False, term_id=term_id, **who)
+    stats['level-test-unregistered'] = (
+        tested.count(),
+        tested.filter(_level_test_done_q()).distinct().count(),
+        tested.filter(no_response=True, status=NewLead.Status.PENDING).count(),
+    )
     return stats
 
 
@@ -2358,6 +2395,8 @@ class EmployeeFollowupProgressView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        from .level_test_followup import sync_level_test_leads
+        sync_level_test_leads()
         if not (can_edit_menu(request.user, 'followups') or can_edit_menu(request.user, 'new-leads')):
             return Response({'error': 'دسترسی ندارید'}, status=status.HTTP_403_FORBIDDEN)
         employee_id, term_id = request.query_params.get('employee_id'), request.query_params.get('term_id')
@@ -2373,6 +2412,11 @@ class EmployeeFollowupProgressView(APIView):
         for key, (total, done, no_answer) in _six_type_stats(term_id, {'assigned_to_id': employee_id}).items():
             total, done = int(total), min(int(done), int(total))
             items[key] = {'total': total, 'completed': done, 'no_answer': int(no_answer), 'percent': round(done * 100 / total) if total else 0}
+
+        from class_management.models import DropoutExtractFollowUp
+        initial_dropout_total = DropoutExtractFollowUp.objects.filter(term_id=term_id, assigned_to_id=employee_id).count()
+        if 'consecutive-dropouts' in items:
+            items['consecutive-dropouts']['initial_total'] = initial_dropout_total
 
         # Weak-student parent calls are recorded per student/session; one student is one dashboard task.
         weak_assigned = EmployeeFollowupDeadlineRule.objects.filter(
@@ -2404,16 +2448,36 @@ class EmployeeFollowupProgressView(APIView):
         return Response({'employee_id': employee_id, 'term_id': term_id, 'items': items})
 
 
+def _all_terms_debtors_q(term_id):
+    """بدهکاران پیگیری کارمندان: تسویه‌نشده‌ها از ابتدا تا ترم انتخابی + تسویه‌شده‌های همان ترم."""
+    return Q(awaiting_registration=False) & _debtors_up_to_q(term_id) & (~Q(status=Debtor.Status.SETTLED) | Q(term_id=term_id))
+
+
+def _debtors_up_to_q(term_id):
+    """ترم‌هایی که از ترم انتخابی جلوتر نیستند (ردیف‌های قدیمیِ بدون ترم هم حساب می‌شوند)."""
+    from class_management.models import Term
+    term = Term.objects.filter(pk=term_id).first()
+    if not term:
+        return Q(term_id=term_id)
+    return Q(term__start_date__lte=term.start_date) | Q(term__isnull=True)
+
+
+def _level_test_done_q():
+    return Q(followups__isnull=False) | Q(status__in=[NewLead.Status.CANCELLED, NewLead.Status.REGISTERED])
+
+
 def _followup_querysets(term_id, employee_id=None):
     """برای هر عنوان: (کل ارجاع‌شده‌ها، ارجاع‌شده‌های انجام‌شده) در کل کارکنان."""
     from class_management.models import ClassSurveyResponse, DropoutExtractFollowUp, MissedExamFollowup
     from class_management.carryover import registered_national_codes
     who = {'assigned_to_id': employee_id} if employee_id else {'assigned_to__isnull': False}
-    waiting = NewLead.objects.filter(**who).exclude(status=NewLead.Status.CANCELLED)
+    waiting = NewLead.objects.filter(lt_listed_at__isnull=True, **who).exclude(status=NewLead.Status.CANCELLED)
     unregistered = UnregisteredStudent.objects.filter(term_id=term_id, **who)
-    debtors = Debtor.objects.filter(term_id=term_id, **who)
-    dropout = DropoutExtractFollowUp.objects.filter(term_id=term_id, **who)
+    debtors = Debtor.objects.filter(_all_terms_debtors_q(term_id), **who)
     registered_codes = registered_national_codes(term_id)
+    dropout = DropoutExtractFollowUp.objects.filter(term_id=term_id, **who).exclude(
+        national_code__in=registered_codes,
+    )
     survey = ClassSurveyResponse.objects.filter(
         (Q(survey_list__term_id=term_id) | Q(class_slot__term_id=term_id)), **who,
     ).distinct()
@@ -2421,10 +2485,14 @@ def _followup_querysets(term_id, employee_id=None):
     return {
         'waiting-list': (waiting, waiting.filter(Q(followup1_at__isnull=False) | Q(followup2_at__isnull=False) | Q(no_response=True))),
         'unregistered': (unregistered, unregistered.filter(followups__isnull=False).distinct()),
-        'debtors': (debtors, debtors.filter(followups__isnull=False).distinct()),
+        'debtors': (debtors, debtors.filter(Q(followups__isnull=False) | Q(status=Debtor.Status.SETTLED)).distinct()),
         'consecutive-dropouts': (dropout, dropout.filter(Q(contacted=True) | Q(no_answer=True) | Q(note__icontains='جواب نداد') | Q(note__icontains='پاسخگو نبود') | Q(note__icontains='جوابگو نبود')).distinct()),
         'class-survey': (survey, survey.filter(Q(completed=True) | Q(call_status='no_answer'))),
         'missed-exam': (missed, missed.filter(Q(completed=True) | Q(no_answer=True))),
+        'level-test-unregistered': (
+            NewLead.objects.filter(lt_listed_at__isnull=False, term_id=term_id, **who),
+            NewLead.objects.filter(lt_listed_at__isnull=False, term_id=term_id, **who).filter(_level_test_done_q()).distinct(),
+        ),
     }
 
 
@@ -2453,6 +2521,8 @@ class EmployeeFollowupRoundView(APIView):
         return can_edit_menu(request.user, 'followups') or can_edit_menu(request.user, 'new-leads')
 
     def get(self, request):
+        from .level_test_followup import sync_level_test_leads
+        sync_level_test_leads()
         if not self._allowed(request):
             return Response({'error': 'دسترسی ندارید'}, status=status.HTTP_403_FORBIDDEN)
         try:
@@ -2557,6 +2627,7 @@ class EmployeeFollowupRoundView(APIView):
             'consecutive-dropouts': 'ریزشی‌های متوالی', 'class-survey': 'نظرسنجی کلاس‌ها',
             'graduate-information': 'ارسال و دریافت اطلاعات فارغ‌التحصیلان', 'library': 'پیگیری کتابخانه',
             'weak-students': 'اخذ لیست دانش‌آموزان ضعیف', 'missed-exam': 'پیگیری دانش‌آموزانی که امتحان نداده‌اند',
+            'level-test-unregistered': 'پیگیری افراد تعیین سطح شده و ثبت‌نام نکرده',
         }
         _delete_followup_notices(labels.get(key, key), employee_ids)
         return Response({'ok': True, 'cleared': cleared})
@@ -2793,14 +2864,20 @@ class WaitingTransferView(APIView):
                                 existing.category_before_move = ''
                                 existing.move_direction, existing.moved_at = 'up', timezone.now()
                                 existing.save()
+                                from .followup_sync import mark_moved, pull_from_dropout
+                                if not pull_from_dropout(existing, request.user):
+                                    mark_moved(existing, 'انتقال دستی از لیست پایین به بالا', request.user)
                                 marked += 1
                         continue
-                    UnregisteredStudent.objects.create(
+                    created = UnregisteredStudent.objects.create(
                         first_name=first, last_name=last, class_level=level, national_code=national, phone=phone,
                         term=term, row_description=f'{self.NOTE}\n{batch_marker}', gender=gender, submitted_by=request.user,
                         followup_category=UnregisteredStudent.FollowupCategory.DROPOUT,
                         move_direction='up', moved_at=timezone.now(),
                     )
+                    from .followup_sync import mark_moved, pull_from_dropout
+                    if not pull_from_dropout(created, request.user):
+                        mark_moved(created, 'انتقال دستی از لیست پایین به بالا', request.user)
                     moved += 1
             except IntegrityError:
                 already += 1

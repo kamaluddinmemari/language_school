@@ -1149,6 +1149,8 @@ class DropoutExtractFollowUp(models.Model):
     not_coming = models.BooleanField(default=False)  # «فرد کلا نمی‌آید» — ردیف قرمز و خارج از پیگیری
     contacted_at = models.DateTimeField(null=True, blank=True)  # زمان آخرین نتیجهٔ پیگیری (تماس گرفته شد یا پاسخگو نبود)
     no_answer = models.BooleanField(default=False)  # «فرد پاسخگو نبود»
+    last_change_at = models.DateTimeField(null=True, blank=True)
+    last_change_text = models.CharField(max_length=255, blank=True, default='')
     note = models.TextField(blank=True)
     updated_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',

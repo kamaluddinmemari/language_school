@@ -30,6 +30,7 @@ PROGRESS_TYPES = {
     'waiting-list': 'پیگیری لیست انتظار',
     'class-survey': 'پیگیری نظرسنجی کلاس‌ها',
     'missed-exam': 'پیگیری امتحان‌نداده‌ها',
+    'level-test-unregistered': 'پیگیری تعیین‌سطحی‌های ثبت‌نام‌نکرده',
     'weak-students': 'لیست دانش‌آموزان ضعیف',
 }
 
@@ -258,6 +259,26 @@ def _start_dt(day):
     return timezone.make_aware(dt.datetime.combine(day, dt.time.min))
 
 
+def level_test_recruitment(user, term, cutoff):
+    """تعیین‌سطحی‌های ارجاعی؛ «جذب» = تماس خود کارمند و بعد ثبت‌نام."""
+    from leads.models import NewLead
+    if not term:
+        return {'total': 0, 'followed': 0, 'registered': 0, 'registered_people': []}
+    rows = list(NewLead.objects.filter(term=term, assigned_to=user, lt_listed_at__isnull=False, lt_listed_at__lte=cutoff)
+                .exclude(status=NewLead.Status.CANCELLED).prefetch_related('followups'))
+    followed, people = 0, []
+    for row in rows:
+        calls = [f.followed_up_at for f in row.followups.all() if f.followed_up_by_id == user.id and f.followed_up_at <= cutoff]
+        if not calls:
+            continue
+        followed += 1
+        done = row.registered_at
+        if row.status == NewLead.Status.REGISTERED and done and min(calls) <= done <= cutoff:
+            people.append({'name': f'{row.first_name} {row.last_name}', 'phone': row.phone,
+                           'date_jalali': quota.jalali(timezone.localtime(done).date())})
+    return {'total': len(rows), 'followed': followed, 'registered': len(people), 'registered_people': people}
+
+
 def collect_unregistered_debtor(user, term, end, now):
     if not term:
         return ps.score_unregistered_debtor(0, 0, 0, 0, 0, 0)
@@ -367,6 +388,18 @@ def compute_period(user, period_type, start, end, settings_obj=None, satisfactio
         follow = quota.collect(user, term, start, end, settings_obj, today)
     except Exception:
         logger.exception('followup quota failed for user %s', user.pk)
+
+    try:
+        tested = level_test_recruitment(user, term, min(_end_of_day(end), now))
+        if tested['total'] and follow and follow['unreg']['applicable']:
+            # ۷۰٪ سهمیهٔ تماس + ۳۰٪ جذب تعیین‌سطحی‌ها
+            unreg = follow['unreg']
+            rate = tested['registered'] * 100 / tested['total']
+            unreg['score'] = round(0.7 * unreg['score'] + 0.3 * rate, 2)
+            unreg['metrics']['level_test'] = tested
+            unreg['formula'] += ' وقتی تعیین‌سطحی ارجاع شده باشد: ۷۰٪ همین امتیاز سهمیه + ۳۰٪ جذب (ثبت‌نام بعد از تماس ÷ ارجاع‌شده‌ها).'
+    except Exception:
+        logger.exception('level test recruitment failed for user %s', user.pk)
 
     def quota_result(group):
         if follow:

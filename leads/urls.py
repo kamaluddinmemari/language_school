@@ -12,8 +12,10 @@ from .views import (
     UnregisteredMoveOptionsView, UnregisteredMoveView,
     StudentStatusRegisterOptionsView, StudentStatusRegisterView,
 )
+from .level_test_followup import LevelTestFollowupView
 
 urlpatterns = [
+    path('leads/level-test-followups/', LevelTestFollowupView.as_view(), name='level-test-followups'),
     path('leads/students/<int:student_id>/register-options/', StudentStatusRegisterOptionsView.as_view(), name='student_status_register_options'),
     path('leads/students/<int:student_id>/register/', StudentStatusRegisterView.as_view(), name='student_status_register'),
     path('leads/new-lead-register/<int:pk>/', NewLeadRegisterView.as_view(), name='new_lead_register'),
