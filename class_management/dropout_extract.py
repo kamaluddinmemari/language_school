@@ -477,9 +477,11 @@ class DropoutExtractFollowUpView(APIView):
                     row = next((r for r in (item.saved_list.rows or []) if isinstance(r, dict) and str(r.get('key')) == str(item.national_code)), {}) or {}
                 people.append({
                     'national_code': item.national_code,
+                    'saved_list_id': item.saved_list_id, 'term_id': item.term_id, 'mode': item.mode,
                     'first_name': row.get('first_name', ''), 'last_name': row.get('last_name', ''),
                     'phone': row.get('phone', ''), 'level': row.get('level', ''),
                     'teacher': row.get('teacher', ''), 'list_name': item.saved_list.name if item.saved_list_id else '',
+                    'contacted': item.contacted, 'no_answer': item.no_answer, 'not_coming': item.not_coming,
                     'contacted_at': item.contacted_at.isoformat() if item.contacted_at else None,
                     'note': item.note,
                 })

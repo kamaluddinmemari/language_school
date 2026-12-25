@@ -27,8 +27,9 @@ GROUPS = {
     'unreg': ('unregistered', 'debtors', 'level-test-unregistered'),
 }
 FORMULA = ('سهم هر روز = ارجاع‌های باقی‌مانده × ساعت کار آن روز ÷ ساعت کار روزهای باقی‌مانده تا ددلاین '
-           '(شیفت صبح ۳ و عصر ۵ ساعت). امتیاز = تماس‌های انجام‌شده (هر روز حداکثر به اندازهٔ سهم) ÷ مجموع سهم‌ها. '
-           'تماسِ بی‌پاسخ هم انجام‌شده حساب می‌شود.')
+           '(شیفت صبح ۳ و عصر ۵ ساعت). امتیاز = تماس‌های انجام‌شده (هر روز حداکثر به اندازهٔ سهم) ÷ مجموع سهم‌ها × ۱۰۰. '
+           'در دورهٔ جاریِ روزانه، هفتگی و ماهانه، پیشرفت امروز تا لحظهٔ گزارش هم محاسبه می‌شود. تماسِ مازاد با کم‌کردن موارد باقی‌مانده، سهم روزهای کاری بعد را پوشش می‌دهد؛ '
+           'هر مورد ارجاعی فقط یک‌بار شمرده می‌شود و تماسِ بی‌پاسخ هم انجام‌شده حساب می‌شود.')
 
 
 def fa(value):
@@ -142,6 +143,10 @@ class Shifts:
                     parts.add('e')
             else:
                 parts.add('e')
+        weekday_counts = {}
+        for logged_day, parts in self.seen.items():
+            weekday_counts.setdefault(logged_day.weekday(), Counter())[frozenset(parts)] += 1
+        self.usual_by_weekday = {weekday: counts.most_common(1)[0][0] for weekday, counts in weekday_counts.items()}
         common = Counter(frozenset(v) for v in self.seen.values()).most_common(1)
         self.usual = common[0][0] if common else None
         self.leave = {}
@@ -157,14 +162,22 @@ class Shifts:
             return 0.0, 'مرخصی'
         if (day.weekday() in self.off or day in self.holidays) and day not in self.seen:
             return 0.0, 'تعطیل'
-        parts = self.seen.get(day) or self.usual
+        parts = self.seen.get(day)
+        shift_basis = ''
+        if parts is None:
+            parts = self.usual_by_weekday.get(day.weekday())
+            if parts:
+                shift_basis = ' (بر اساس شیفت معمولِ همین روز هفته)'
+            else:
+                parts = self.usual
+                if parts:
+                    shift_basis = ' (بر اساس شیفت معمول)'
         if not parts:
             hours, label = (MORNING_HOURS + EVENING_HOURS) / 2, 'شیفت نامشخص'
         else:
             hours = (MORNING_HOURS if 'm' in parts else 0) + (EVENING_HOURS if 'e' in parts else 0)
             label = 'تمام‌وقت' if len(parts) == 2 else ('صبح' if 'm' in parts else 'عصر')
-            if day not in self.seen:
-                label += ' (بر اساس شیفت معمول)'
+            label += shift_basis
         return max(0.0, hours - self.leave.get(day, 0.0)), label
 
 
@@ -287,8 +300,8 @@ def collect(user, term, start, end, settings_obj, today):
                 lines += [r for r in plan(items, kind, windows[kind], shifts, end, today)
                           if r['date'] >= start and (kind not in paused or r['date'] < paused[kind])]
         note = f'برای «{"، ".join(missing)}» ددلاین تعریف نشده و در امتیاز نیامده است.' if missing else ''
-        # امروزِ ناتمام در هفته و ماه حساب نمی‌شود؛ در گزارش روزانه زنده است
-        scored = [r for r in lines if not (r['date'] == today and start != end and r['done'] < r['quota'])]
+        # پیشرفت امروز در هر سه دورهٔ باز (روزانه، هفتگی و ماهانه) تا همین لحظه محاسبه می‌شود.
+        scored = lines
         quota = sum(r['quota'] for r in scored)
         done = sum(min(r['done'], r['quota']) for r in scored)
         if not quota:

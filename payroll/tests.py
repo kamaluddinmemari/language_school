@@ -1,8 +1,13 @@
+import datetime as dt
+from types import SimpleNamespace
+from unittest.mock import patch
+
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 import jdatetime
 
 from .models import LeaveBalance, LeaveRequest, MonthlyPayroll, SalaryProfile, daily_leave_usage_by_month
+from . import quota
 
 
 class ExcessMorningLeavePayrollTests(TestCase):
@@ -129,3 +134,51 @@ class ExcessMorningLeavePayrollTests(TestCase):
         # Excess leave is first paid as credited hours and then deducted once,
         # so it cannot create a duplicate charge or an unearned net payment.
         self.assertEqual(payroll.net_pay, 0)
+
+
+class FollowupQuotaScoringTests(SimpleTestCase):
+    def test_today_is_scored_in_current_daily_weekly_and_monthly_periods(self):
+        today = dt.date(2026, 12, 24)
+        periods = (
+            ('روزانه', today, today),
+            ('هفتگی', today - dt.timedelta(days=5), today + dt.timedelta(days=1)),
+            ('ماهانه', today.replace(day=1), today + dt.timedelta(days=7)),
+        )
+        item = SimpleNamespace(kind='waiting-list', assigned_on=today - dt.timedelta(days=6))
+        line = {
+            'date': today, 'kind': 'waiting-list', 'shift': 'صبح', 'hours': 3,
+            'total': 8, 'remaining': 5, 'quota': 4, 'done': 3,
+            'deadline': today + dt.timedelta(days=7),
+        }
+
+        for label, start, end in periods:
+            with self.subTest(period=label), \
+                    patch('payroll.quota.sync_items', return_value=[item]), \
+                    patch('payroll.quota._windows', return_value={'waiting-list': (start, end)}), \
+                    patch('payroll.quota._paused', return_value={}), \
+                    patch('payroll.quota.Shifts', return_value=object()), \
+                    patch('payroll.quota.plan', return_value=[line]):
+                result = quota.collect(SimpleNamespace(id=1), object(), start, end, object(), today)
+
+            progress = result['progress']
+            self.assertTrue(progress['applicable'])
+            self.assertEqual(progress['metrics']['quota_total'], 4)
+            self.assertEqual(progress['metrics']['quota_done'], 3)
+            self.assertEqual(progress['score'], 75)
+            self.assertEqual(progress['metrics']['report'][0]['date'], today.isoformat())
+
+    def test_same_weekday_shift_overrides_the_employee_wide_fallback(self):
+        day = dt.date(2026, 12, 23)  # چهارشنبه
+        shifts = quota.Shifts.__new__(quota.Shifts)
+        shifts.off = set()
+        shifts.holidays = set()
+        shifts.seen = {}
+        shifts.usual_by_weekday = {day.weekday(): frozenset({'e'})}
+        shifts.usual = frozenset({'m'})
+        shifts.leave = {}
+
+        hours, label = shifts.info(day)
+
+        self.assertEqual(hours, quota.EVENING_HOURS)
+        self.assertIn('شیفت عصر', label)
+        self.assertIn('همین روز هفته', label)

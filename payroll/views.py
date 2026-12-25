@@ -805,15 +805,21 @@ class EmployeePerformanceRecalculateView(APIView):
 
 
 def _refresh_cached(user):
-    key = f'performance_refresh_{user.pk}'
-    # قفل پیش از محاسبه گرفته می‌شود تا درخواست‌های همزمان دوباره و با هم در دیتابیس ننویسند
-    if not cache.add(key, 1, 300):
+    # کلید نسخه‌دار، محدودکنندهٔ قدیمیِ ۵دقیقه‌ای را پس از انتشار بی‌اثر می‌کند.
+    key = f'performance_refresh_v2_{user.pk}'
+    lock_key = f'{key}_lock'
+    # قفل جدا از محدودکننده است تا محاسبهٔ طولانی باعث اجرای همزمان نشود.
+    if not cache.add(lock_key, 1, 300):
         return
     try:
+        if not cache.add(key, 1, 30):
+            return
         perf_engine.refresh_user(user)
     except Exception:
         cache.delete(key)
         raise
+    finally:
+        cache.delete(lock_key)
     keys = set(cache.get('performance_refresh_keys', []))
     keys.add(key)
     cache.set('performance_refresh_keys', list(keys), 3600)
