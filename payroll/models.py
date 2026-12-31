@@ -676,7 +676,17 @@ class MonthlyPayroll(models.Model):
         # ساعات مرخصی مازاد در ناخالص دیده می‌شود و همان مبلغ در «کسر کم‌کاری» کم می‌شود؛
         # یعنی دقیقاً یک‌بار از حقوق خالص اثر می‌گذارد.
         base = round(self.hourly_wage * (float(self.effective_worked_hours) + self.excess_daily_leave_hours_this_month))
-        return base + self.overtime_pay + self.holiday_work_pay + self.bonus_amount + self.extra_payment
+        return base + self.overtime_pay + self.holiday_work_pay + self.bonus_amount + self.extra_payment + self.year_end_total
+
+    @property
+    def year_end_lines(self):
+        """عیدی/سنوات تأییدشده‌ای که (کامل یا قسطی) در فیش همین ماه می‌آید؛ مشمول بیمه نیست."""
+        from .year_end import lines_for
+        return lines_for(self) if self.user_id else []
+
+    @property
+    def year_end_total(self):
+        return sum(line['amount'] for line in self.year_end_lines)
 
     @property
     def total_deductions(self):
@@ -1215,3 +1225,53 @@ class FollowupQuotaItem(models.Model):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['user', 'term', 'kind', 'item_id'], name='uniq_followup_quota_item')]
+
+
+class FollowupRetryItem(models.Model):
+    """پیگیری مجددِ «پاسخگو نبود» بعد از تمام شدن لیست اصلی؛ حداکثر در دو روز کاری."""
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='+')
+    term = models.ForeignKey('class_management.Term', on_delete=models.CASCADE, related_name='+')
+    kind = models.CharField(max_length=30)
+    item_id = models.PositiveIntegerField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    due_on = models.DateField()
+    done_on = models.DateField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['user', 'term', 'kind', 'item_id'], name='uniq_followup_retry_item')]
+
+
+class YearEndSettlement(models.Model):
+    """تنظیم و تأیید عیدی/سنوات هر کارمند؛ مبلغ هنگام تأیید ثابت می‌شود."""
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='year_end_settlements')
+    jalali_year = models.PositiveIntegerField()
+    kind = models.CharField(max_length=10, choices=[('eidi', 'عیدی'), ('severance', 'سنوات')])
+    installments = models.PositiveSmallIntegerField(default=1)
+    start_year = models.PositiveIntegerField()
+    start_month = models.PositiveSmallIntegerField(default=12)
+    deduct_prepaid = models.BooleanField(default=True)
+    approved = models.BooleanField(default=False)
+    amount = models.PositiveBigIntegerField(default=0)
+    approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    approved_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['user', 'jalali_year', 'kind'], name='unique_year_end_per_user')]
+
+
+class RecruitmentPoints(models.Model):
+    """امتیاز هر نوع جذب در یک ترم."""
+    term = models.OneToOneField('class_management.Term', on_delete=models.CASCADE, related_name='+')
+    points = models.JSONField(default=dict)
+
+
+class RecruitmentManual(models.Model):
+    """جذب قدیمیِ بدون کارمند که مدیر دستی به یک کارمند داده است."""
+    term = models.ForeignKey('class_management.Term', on_delete=models.CASCADE, related_name='+')
+    category = models.CharField(max_length=20)
+    person = models.CharField(max_length=20)
+    employee = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='+')
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['term', 'category', 'person'], name='unique_manual_recruit')]
+

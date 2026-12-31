@@ -1,11 +1,13 @@
 """پیگیری «تعیین سطح شده و ثبت‌نام نکرده».
 
 هر ردیف همان NewLead (لیست انتظار ورودی‌های جدید) است که lt_listed_at دارد؛
-پس در لیست انتظار هم دیده می‌شود، ولی آمار و ارجاعش جداست.
+پس هم‌زمان در لیست انتظار هم ثبت می‌شود و در پیگیری هر دو بخش حساب می‌شود
+(پیگیرِ فرد در هر دو یکی است).
 """
 import datetime as dt
 import logging
 
+from core.background import run_in_background
 from django.core.cache import cache
 from django.utils import timezone
 from rest_framework.permissions import IsAuthenticated
@@ -36,7 +38,7 @@ def _keys(code, first, last, phone):
 
 
 def sync_level_test_leads(force=False):
-    if not force and not cache.add('lt_followup_sync', 1, 60):
+    if not force and not cache.add('lt_followup_sync', 1, 600):
         return 0
     try:
         return _sync()
@@ -48,13 +50,14 @@ def sync_level_test_leads(force=False):
 def _sync():
     from class_management.models import ClassSlotEnrollment, get_current_term
     from level_tests.models import LevelTest
-    from .services import auto_register_waiting_leads
+    from .services import auto_register_waiting_leads_throttled
 
     today = timezone.localdate()
     term = get_current_term()
     added = 0
     since = timezone.now() - dt.timedelta(days=LOOKBACK_DAYS + 30)
-    tests = list(LevelTest.objects.filter(status=LevelTest.Status.COMPLETED, created_at__gte=since).order_by('-id'))
+    tests = list(LevelTest.objects.filter(status=LevelTest.Status.COMPLETED, created_at__gte=since)
+                 .select_related('student').order_by('-id'))
     listed = set(NewLead.objects.filter(lt_listed_at__isnull=False, level_test__isnull=False).values_list('level_test_id', flat=True))
     seen = set()
     for lead in NewLead.objects.filter(lt_listed_at__isnull=False):
@@ -84,7 +87,9 @@ def _sync():
             continue
         lead = test.followup_lead or next((others[k] for k in keys if k in others), None)
         if lead and lead.status != NewLead.Status.PENDING:
-            continue
+            if not term or lead.term_id in (None, term.pk):
+                continue
+            lead = None  # سابقهٔ ترم‌های قبل مانع ورود دوباره با تعیین سطح تازه نیست
         if not lead:
             lead = NewLead(
                 first_name=test.first_name, last_name=test.last_name, father_name=test.father_name,
@@ -95,13 +100,15 @@ def _sync():
                 continue
         lead.level_test = test
         lead.lt_listed_at = timezone.now()
-        lead.requested_level = lead.requested_level or test.level
-        lead.gender = lead.gender or test.gender
+        lead.requested_level = test.level or lead.requested_level  # سطح تعیین‌شده مقدم است
+        lead.gender = lead.gender or test.gender or getattr(test.student, 'gender', '') or ''
+        lead.father_name = lead.father_name or test.father_name
+        lead.birth_date = lead.birth_date or test.birth_date
         lead.term = lead.term or term
         lead.save()
         LevelTest.objects.filter(pk=test.pk).update(followup_lead=lead)
         added += 1
-    auto_register_waiting_leads()  # ثبت‌نام‌شده‌ها خودکار از پیگیری خارج می‌شوند
+    auto_register_waiting_leads_throttled()  # ثبت‌نام‌شده‌ها خودکار از پیگیری خارج می‌شوند
     return added
 
 
@@ -133,13 +140,16 @@ def payload(lead):
     test_day = (test.test_date or test.created_at) if test else None
     test_date = (_jalali(test_day) or '') if test_day else ''
     last = calls[-1] if calls else None
+    level = (test.level if test else lead.requested_level) or 'نامشخص'
+    date_part, _, time_part = test_date.partition(' - ')
     return {
         'id': lead.id, 'first_name': lead.first_name, 'last_name': lead.last_name,
         'national_code': lead.national_code, 'phone': lead.phone,
         'level': test.level if test else lead.requested_level,
         'suitable_class': (test.assigned_class_display if test else '') or '',
         'test_date': test_date, 'term_id': lead.term_id,
-        'label': f'تعیین سطح در تاریخ {test_date} — هنوز در هیچ کلاسی ثبت‌نام نکرده',
+        'label': (f'در تاریخ {date_part}' + (f' ساعت {time_part}' if time_part else '')
+                  + f' سطح {level} تعیین سطح داده ولی ثبت‌نام نکرده — از پیگیری تعیین سطح‌ها به لیست انتظار آمده'),
         'state': state, 'assigned_to': lead.assigned_to_id, 'assigned_to_name': _name(lead.assigned_to),
         'last_call': f'{_jalali(last.followed_up_at)} — {_name(last.followed_up_by)}' if last else '',
     }
@@ -156,7 +166,7 @@ class LevelTestFollowupView(APIView):
         manager = self._manager(request.user)
         if not manager and request.user.role not in STAFF_ROLES:
             return Response({'error': 'دسترسی ندارید'}, status=403)
-        sync_level_test_leads()
+        run_in_background('level-test-sync', sync_level_test_leads)
         qs = (NewLead.objects.filter(lt_listed_at__isnull=False).select_related('level_test', 'assigned_to')
               .prefetch_related('followups__followed_up_by').order_by('-lt_listed_at', '-id'))
         if not manager:
@@ -212,5 +222,5 @@ class LevelTestFollowupView(APIView):
         if action == 'reset':
             lead.followups.all().delete()
         else:
-            NewLeadFollowup.objects.create(lead=lead, followed_up_by=user)
+            NewLeadFollowup.objects.create(lead=lead, followed_up_by=user, answered=action != 'no_answer')
         return Response(payload(lead))

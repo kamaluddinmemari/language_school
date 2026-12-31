@@ -5,6 +5,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from .models import UnregisteredStudent, UnregisteredStudentFollowup, build_identity_key
+from .no_answer import record as record_no_answer
 
 logger = logging.getLogger(__name__)
 
@@ -52,9 +53,11 @@ def _who(user):
     return user.get_full_name().strip() or user.username
 
 
-def state_label(contacted, no_answer, not_coming):
+def state_label(contacted, no_answer, not_coming, in_class=False):
     if not_coming:
         return 'فرد کلاً نمی‌آید'
+    if in_class:
+        return 'فرد سر کلاس است'
     if no_answer:
         return 'فرد جواب نداد'
     if contacted:
@@ -69,8 +72,8 @@ def change_text(what, source, user):
 
 def mark_moved(record, how, user):
     """ثبت آخرین وضعیت برای جابه‌جایی دستی یا انتقال از اپ."""
-    label = state_label(record.contacted, record.no_answer, record.not_coming)
-    if not (record.contacted or record.no_answer or record.not_coming):
+    label = state_label(record.contacted, record.no_answer, record.not_coming, record.in_class)
+    if not (record.contacted or record.no_answer or record.not_coming or record.in_class):
         label = 'هنوز تماسی ثبت نشده'
     record.last_change_at = timezone.now()
     record.last_change_text = change_text(label, how, user)
@@ -106,7 +109,7 @@ def dropout_assignee_lookup(term, only_called=False):
     ).order_by('-updated_at', '-id')
     explicit, callers = [], []
     for item in items:
-        called = item.contacted or item.no_answer or item.not_coming
+        called = item.contacted or item.no_answer or item.not_coming or item.in_class
         if only_called and not called:
             continue
         if item.assigned_to and item.assigned_to.is_active:
@@ -140,7 +143,7 @@ def dropout_assignee_lookup(term, only_called=False):
 def assign_from_dropout(item, saved, previous_id=None):
     """پیگیرِ ریزشی را روی ردیفِ همان فرد در لیست بالای ثبت‌نام‌نشده‌ها می‌گذارد.
     فقط ردیف بدون پیگیر (یا با پیگیر قبلیِ همین ریزشی) تغییر می‌کند."""
-    if not item.assigned_to_id or not (item.contacted or item.no_answer or item.not_coming):
+    if not item.assigned_to_id or not (item.contacted or item.no_answer or item.not_coming or item.in_class):
         return 0
     row = next((r for r in ((saved.rows if saved else None) or [])
                 if isinstance(r, dict) and str(r.get('key')) == item.national_code), None)
@@ -176,15 +179,33 @@ def fix_moved_assignees(term):
     return changed
 
 
-def _apply_to_unregistered(identity, term, state, user, source, row, at=None, assignee_id=None):
-    contacted, no_answer, not_coming = state
+def _came_from_dropout(record):
+    return (FROM_DROPOUT in (record.last_change_text or '')
+            or record.followups.filter(note__contains=SYNC_MARK).exists())
+
+
+def _state_of(record):
+    return (record.contacted, record.no_answer, record.not_coming, record.in_class)
+
+
+def _move_below(record, now):
+    record.category_before_move = record.followup_category
+    record.followup_category = UnregisteredStudent.FollowupCategory.WAITING
+    record.move_direction, record.moved_at = 'down', now
+
+
+def _apply_to_unregistered(identity, term, state, user, source, row, at=None, assignee_id=None, new_try=False):
+    """«پاسخگو نبود»، «سر کلاس است» و «احتمالاً می‌آید» خودکار به لیست بالا می‌روند؛
+    فقط «این ترم نمی‌آید» در لیست پایین می‌ماند."""
+    contacted, no_answer, not_coming, in_class = state
     if not term or _is_registered(identity, term):
         return
     record = _find_record(identity, term)
     if record and record.status == UnregisteredStudent.Status.REGISTERED:
         return
     waiting = bool(record) and record.followup_category == UnregisteredStudent.FollowupCategory.WAITING
-    if not any(state) and (not record or waiting):
+    goes_up = (contacted or no_answer or in_class) and not not_coming
+    if not record and not goes_up:
         return
     now = at or timezone.now()
     # پیگیرِ بخش ریزشی، پیگیرِ همین فرد در لیست بالا هم می‌شود
@@ -210,38 +231,49 @@ def _apply_to_unregistered(identity, term, state, user, source, row, at=None, as
             submitted_by=user, move_direction='up', moved_at=now, assigned_to_id=assignee_id,
         )
     elif waiting:
-        record.assigned_to_id = assignee_id or record.assigned_to_id
-        before = record.category_before_move
-        record.followup_category = before if before in ('unpaid', 'dropout', 'none') else UnregisteredStudent.FollowupCategory.UNPAID
-        record.category_before_move = ''
-        record.move_direction, record.moved_at = 'up', now
+        if goes_up:
+            record.assigned_to_id = assignee_id or record.assigned_to_id
+            before = record.category_before_move
+            record.followup_category = before if before in ('unpaid', 'dropout', 'none') else UnregisteredStudent.FollowupCategory.UNPAID
+            record.category_before_move = ''
+            record.move_direction, record.moved_at = 'up', now
+        elif _state_of(record) == state and not new_try:
+            return
     else:
         newly_assigned = bool(assignee_id) and not record.assigned_to_id
         if newly_assigned:
             record.assigned_to_id = assignee_id
-        if (record.contacted, record.no_answer, record.not_coming) == state:
+        if not_coming and _came_from_dropout(record):
+            _move_below(record, now)
+        elif _state_of(record) == state and not (new_try and no_answer):
             if newly_assigned:
                 record.save(update_fields=['assigned_to', 'updated_at'])
             return
-    changed_call = (record.contacted, record.no_answer) != (contacted, no_answer)
-    record.contacted, record.no_answer, record.not_coming = state
+    changed_call = (record.contacted, record.no_answer) != (contacted, no_answer) or (new_try and no_answer)
+    record.contacted, record.no_answer, record.not_coming, record.in_class = state
     record.last_change_at = now
     record.last_change_text = change_text(state_label(*state), source, user)
     record.save()
-    if changed_call:
+    # ردیفی که بالا آمده باید سابقهٔ تماس داشته باشد تا دوباره «تماس‌نگرفته» شمرده نشود
+    if changed_call or ((contacted or no_answer) and not record.followups.exists()):
         if contacted or no_answer:
             note = 'تماس گرفته شد، پاسخگو نبود' if no_answer else 'پیگیری شد'
             call = UnregisteredStudentFollowup.objects.create(student=record, followed_up_by=user, note=f'{note} ({SYNC_MARK})')
             if at:  # تماس قدیمی به اسم امروز حساب نشود
                 UnregisteredStudentFollowup.objects.filter(pk=call.pk).update(followed_up_at=at)
-        else:
+        elif not (in_class or not_coming):
             record.followups.filter(note__contains=SYNC_MARK).delete()
 
 
-def _apply_to_dropout(identity, term, state, user, source, skip_pk=None, at=None):
+def _apply_to_dropout(identity, term, state, user, source, skip_pk=None, at=None, new_try=False):
     from class_management.models import DropoutExtractFollowUp, DropoutExtractList
     if not term:
         return
+    # تماسِ پاسخ‌داده‌شده در ثبت‌نام‌نشده‌ها باید در ریزشی هم «گفتگوی موفق» ثبت شود؛
+    # و برعکس، گفتگوی موفقِ قبلیِ ریزشی با تماسِ «پاسخگو نبود»ِ بعدی پاک نمی‌شود.
+    # در هر دو جهت، اولین زمان و تماس‌گیرندهٔ گفتگوی موفق حفظ می‌شود تا سابقهٔ قبلی کارمند گم نشود.
+    contacted, no_answer, not_coming, _in_class = state
+    answered_now = bool(contacted and not no_answer and not not_coming)
     targets = {}
     for saved in DropoutExtractList.objects.filter(term=term).exclude(mode='carryover'):
         for row in (saved.rows or []):
@@ -265,18 +297,30 @@ def _apply_to_dropout(identity, term, state, user, source, skip_pk=None, at=None
     for item in items:
         if item.pk and item.pk == skip_pk:
             continue
-        if item.pk and (item.contacted, item.no_answer, item.not_coming) == state:
+        # گفتگوی موفقِ قبلی هرگز با یک وضعیت بعدی پاک نمی‌شود؛ فقط اگر هنوز ثبت نشده و این تماس پاسخ‌داده‌شده است ثبت می‌شود.
+        keep_answered = bool(item.answered_at) if item.pk else False
+        again = new_try and no_answer
+        if item.pk and _state_of(item) == state and not (answered_now and not keep_answered) and not again:
             continue
-        if not item.pk or (item.contacted, item.no_answer) != state[:2]:
-            item.contacted_at = now if (state[0] or state[1]) else None
-        item.contacted, item.no_answer, item.not_coming = state
+        if not item.pk or (item.contacted, item.no_answer) != state[:2] or item.in_class != state[3] or again:
+            item.contacted_at = now if (state[0] or state[1] or state[3]) else None
+        item.contacted, item.no_answer, item.not_coming, item.in_class = state
+        if keep_answered:
+            # وضعیت فعلی عوض می‌شود، ولی «اولین گفتگوی موفق» و تماس‌گیرنده‌اش دست‌نخورده می‌ماند
+            # (save() مدل هم فقط وقتی answered_at خالی است آن را پر می‌کند).
+            pass
+        elif answered_now:
+            item.answered_at = now
+            item.answered_by_id = user.pk if user else item.answered_by_id
         item.last_change_at = now
         item.last_change_text = change_text(state_label(*state), source, user)
         item.updated_by = user
         item.save()
+        if again:
+            record_no_answer('consecutive-dropouts', item.pk, user)
 
 
-def sync_from_dropout(item, saved, user, at=None):
+def sync_from_dropout(item, saved, user, at=None, new_try=False):
     """بعد از تغییر وضعیت در لیست ریزشی."""
     try:
         with transaction.atomic():
@@ -293,20 +337,91 @@ def sync_from_dropout(item, saved, user, at=None):
             if not _digits(identity[0]) and len(_digits(item.national_code)) == 10:
                 identity = (item.national_code, identity[1], identity[2])
             term = saved.term if saved else item.term
-            state = (item.contacted, item.no_answer, item.not_coming)
+            state = _state_of(item)
             _apply_to_unregistered(identity, term, state, user, FROM_DROPOUT, row, at=at,
-                                   assignee_id=item.assigned_to_id)  # خالی = از روی تماس‌گیرنده
-            _apply_to_dropout(identity, term, state, user, FROM_DROPOUT, skip_pk=item.pk, at=at)
+                                   assignee_id=item.assigned_to_id, new_try=new_try)  # خالی = از روی تماس‌گیرنده
+            _apply_to_dropout(identity, term, state, user, FROM_DROPOUT, skip_pk=item.pk, at=at, new_try=new_try)
     except Exception:
         logger.exception('followup sync from dropout failed')
 
 
-def sync_from_unregistered(record, user, source=FROM_UNREGISTERED):
+def _lower_not_coming(record):
+    """«این ترم نمی‌آید» روی ردیف ریزشیِ لیست بالا: ردیف به لیست پایین برمی‌گردد."""
+    if not record.not_coming or record.followup_category == UnregisteredStudent.FollowupCategory.WAITING:
+        return
+    if record.status == UnregisteredStudent.Status.REGISTERED or not _came_from_dropout(record):
+        return
+    _move_below(record, timezone.now())
+    record.save()
+
+
+def _raise_from_waiting(record):
+    """نتیجه‌ای که روی ردیف لیست پایین ثبت شده: اگر فرد ریزشی است و «نمی‌آید» نیست، بالا می‌رود."""
+    if record.followup_category != UnregisteredStudent.FollowupCategory.WAITING or record.not_coming:
+        return
+    if record.status == UnregisteredStudent.Status.REGISTERED or not (record.contacted or record.no_answer or record.in_class):
+        return
+    if not (_came_from_dropout(record) or _in_dropout(_identity(record), record.term)):
+        return
+    before = record.category_before_move
+    record.followup_category = before if before in ('unpaid', 'dropout', 'none') else UnregisteredStudent.FollowupCategory.UNPAID
+    record.category_before_move = ''
+    record.move_direction, record.moved_at = 'up', timezone.now()
+    record.assigned_to_id = record.assigned_to_id or dropout_assignee_lookup(record.term)(_identity(record))
+    record.save()
+
+
+def _in_dropout(identity, term):
+    from class_management.models import DropoutExtractList
+    return any(isinstance(row, dict) and _same(_row_identity(row), identity)
+               for saved in DropoutExtractList.objects.filter(term=term).exclude(mode='carryover')
+               for row in (saved.rows or []))
+
+
+def raise_previous():
+    """موارد قبلی: هر فرد ریزشیِ «پاسخگو نبود»/«سر کلاس»/«احتمالاً می‌آید» به لیست بالا می‌رود."""
+    from class_management.models import DropoutExtractFollowUp
+    latest = {}
+    for item in DropoutExtractFollowUp.objects.exclude(mode='carryover').select_related(
+            'saved_list', 'term', 'updated_by').order_by('updated_at', 'id'):
+        saved = item.saved_list
+        term = saved.term if saved else item.term
+        row = next((r for r in ((saved.rows if saved else None) or [])
+                    if isinstance(r, dict) and str(r.get('key')) == item.national_code), None)
+        if row is None:
+            from accounts.models import User
+            person = User.objects.filter(role='student', national_code=item.national_code).first()
+            if not person:
+                continue
+            row = {'first_name': person.first_name, 'last_name': person.last_name,
+                   'national_code': person.national_code, 'phone': person.phone}
+        identity = _row_identity(row)
+        if not _digits(identity[0]) and len(_digits(item.national_code)) == 10:
+            identity = (item.national_code, identity[1], identity[2])
+        if term:  # آخرین وضعیت هر فرد ملاک است
+            latest[term.pk, _digits(identity[0]) or item.national_code] = (identity, term, item, row)
+    for identity, term, item, row in latest.values():
+        state = _state_of(item)
+        if item.not_coming or not (item.contacted or item.no_answer or item.in_class):
+            continue
+        record = _find_record(identity, term)
+        if record and record.followup_category != UnregisteredStudent.FollowupCategory.WAITING:
+            continue
+        try:
+            with transaction.atomic():
+                _apply_to_unregistered(identity, term, state, item.updated_by, FROM_DROPOUT, row,
+                                       at=item.contacted_at, assignee_id=item.assigned_to_id)
+        except Exception:
+            logger.exception('raise previous dropout row failed: %s', item.pk)
+
+
+def sync_from_unregistered(record, user, source=FROM_UNREGISTERED, new_try=False):
     """بعد از تغییر وضعیت در ثبت‌نام‌نشده‌ها (یا لیست پایین)."""
     try:
         with transaction.atomic():
-            state = (record.contacted, record.no_answer, record.not_coming)
-            _apply_to_dropout(_identity(record), record.term, state, user, source)
+            _apply_to_dropout(_identity(record), record.term, _state_of(record), user, source, new_try=new_try)
+            _lower_not_coming(record)
+            _raise_from_waiting(record)
     except Exception:
         logger.exception('followup sync from unregistered failed')
 
@@ -316,9 +431,9 @@ def pull_from_dropout(record, user):
     from class_management.models import DropoutExtractFollowUp
     try:
         identity = _identity(record)
-        items = DropoutExtractFollowUp.objects.filter(term=record.term).select_related('saved_list').order_by('-updated_at')
+        items = DropoutExtractFollowUp.objects.filter(term=record.term).prefetch_related('saved_list').order_by('-updated_at')
         for item in items:
-            if not (item.contacted or item.no_answer or item.not_coming):
+            if not (item.contacted or item.no_answer or item.not_coming or item.in_class):
                 continue
             code = _digits(identity[0])
             matched = bool(code) and item.national_code == code
@@ -327,7 +442,7 @@ def pull_from_dropout(record, user):
                               for r in (item.saved_list.rows or []))
             if matched:
                 with transaction.atomic():
-                    _apply_to_unregistered(identity, record.term, (item.contacted, item.no_answer, item.not_coming),
+                    _apply_to_unregistered(identity, record.term, _state_of(item),
                                            item.updated_by or user, FROM_DROPOUT, {})
                 record.refresh_from_db()
                 return True

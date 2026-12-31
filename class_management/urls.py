@@ -44,6 +44,8 @@ from .survey import (
     SurveyListView, SurveyResponseView, TeacherSurveyResultsView, SurveyReportExcelView, SurveyReportView, SurveyTeacherExcelView, SurveyQuestionView,
 )
 
+from .withdrawals import DropoutExtractWithdrawalView
+
 urlpatterns = [
     path('class-management/missed-exams/', MissedExamFollowupView.as_view(), name='missed_exam_followups'),
     path('class-management/slots/merge/preview/', ClassMergePreviewView.as_view(), name='class_slot_merge_preview'),
@@ -118,6 +120,7 @@ urlpatterns = [
     path('class-management/dropout-extract/commit/', DropoutExtractCommitView.as_view(), name='dropout_extract_commit'),
     path('class-management/dropout-extract/lists/', DropoutExtractListView.as_view(), name='dropout_extract_lists'),
     path('class-management/dropout-extract/reference/', DropoutExtractReferenceView.as_view(), name='dropout_extract_reference'),
+    path('class-management/dropout-extract/lists/withdrawals/', DropoutExtractWithdrawalView.as_view(), name='dropout_extract_withdrawals'),
     path('class-management/dropout-extract/lists/reconcile/', DropoutExtractReconcileView.as_view(), name='dropout_extract_reconcile'),
     path('class-management/dropout-extract/lists/reconcile-fix/', DropoutExtractReconcileFixView.as_view(), name='dropout_extract_reconcile_fix'),
     path('class-management/dropout-extract/lists/refresh-preview/', DropoutExtractListRefreshPreviewView.as_view(), name='dropout_extract_list_refresh_preview'),

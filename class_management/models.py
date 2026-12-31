@@ -1,7 +1,7 @@
 from django.db import models
 from django.conf import settings
 from django.utils import timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_CEILING
 import jdatetime
 from accounts.archive import keep_current_term_records
 from level_tests.levels import get_all_level_choices
@@ -248,7 +248,7 @@ class GraduatedStudentInfo(models.Model):
         # با وجود یک یا دو نمره هم میانگینِ نمره‌های ثبت‌شده محاسبه می‌شود.
         # اگر هیچ نمره‌ای نباشد، average_grade مستقل (واردشده در فرم دستی) حفظ می‌شود.
         if grades:
-            self.average_grade = (sum(grades) / len(grades)).quantize(Decimal('0.01'))
+            self.average_grade = (sum(grades) / len(grades)).to_integral_value(rounding=ROUND_CEILING)
         super().save(*args, **kwargs)
 
 
@@ -1149,6 +1149,7 @@ class DropoutExtractFollowUp(models.Model):
     not_coming = models.BooleanField(default=False)  # «فرد کلا نمی‌آید» — ردیف قرمز و خارج از پیگیری
     contacted_at = models.DateTimeField(null=True, blank=True)  # زمان آخرین نتیجهٔ پیگیری (تماس گرفته شد یا پاسخگو نبود)
     no_answer = models.BooleanField(default=False)  # «فرد پاسخگو نبود»
+    in_class = models.BooleanField(default=False)  # «فرد سر کلاس است»
     last_change_at = models.DateTimeField(null=True, blank=True)
     last_change_text = models.CharField(max_length=255, blank=True, default='')
     note = models.TextField(blank=True)
@@ -1156,6 +1157,23 @@ class DropoutExtractFollowUp(models.Model):
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
     )
     updated_at = models.DateTimeField(auto_now=True)
+    # اولین گفتگوی موفق؛ با تغییرهای بعدیِ وضعیت پاک نمی‌شود (مبنای گزارش جذب)
+    answered_at = models.DateTimeField(null=True, blank=True)
+    answered_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+
+    def save(self, *args, **kwargs):
+        if self.in_class and (self.contacted or self.no_answer or self.not_coming):
+            self.in_class = False
+            if kwargs.get('update_fields') is not None:
+                kwargs['update_fields'] = list(kwargs['update_fields']) + ['in_class']
+        if self.contacted and not self.no_answer and not self.not_coming and not self.answered_at and self.contacted_at:
+            self.answered_at = self.contacted_at
+            self.answered_by_id = self.updated_by_id or self.assigned_to_id
+            if kwargs.get('update_fields') is not None:
+                kwargs['update_fields'] = list(kwargs['update_fields']) + ['answered_at', 'answered_by']
+        super().save(*args, **kwargs)
 
     class Meta:
         constraints = [
@@ -1401,3 +1419,33 @@ class MissedExamFollowup(models.Model):
 
     def __str__(self):
         return f'{self.row_number}. {self.last_name} — {self.level} — {self.exam_type}'
+
+
+class TermWithdrawal(models.Model):
+    """فردی که ثبت‌نام بود و بعد (استرداد، کیف پول، انصراف) از لیست ترم حذف شد.
+    در همان ترم دوباره وارد لیست انتظار نمی‌شود؛ در ترم بعد برای پیگیری وارد می‌شود."""
+
+    class Reason(models.TextChoices):
+        REFUND = 'refund', 'استرداد وجه'
+        WALLET = 'wallet', 'هزینه در کیف پول مانده'
+        CANCEL = 'cancel', 'انصراف از این ترم'
+        OTHER = 'other', 'سایر'
+
+    student = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='term_withdrawals')
+    term = models.ForeignKey(Term, on_delete=models.CASCADE, related_name='withdrawals')
+    reason = models.CharField(max_length=10, choices=Reason.choices, default=Reason.REFUND)
+    note = models.CharField(max_length=255, blank=True, default='')
+    amount = models.PositiveIntegerField(default=0)
+    class_number = models.CharField(max_length=20, blank=True, default='')
+    level = models.CharField(max_length=50, blank=True, default='')
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+    carried_to = models.ForeignKey(Term, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+
+    class Meta:
+        ordering = ['-created_at']
+        constraints = [models.UniqueConstraint(fields=['student', 'term'], name='uniq_withdrawal_student_term')]
+
+    @property
+    def reason_text(self):
+        return self.get_reason_display() + (f' — {self.note}' if self.note else '')

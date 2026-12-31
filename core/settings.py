@@ -58,6 +58,9 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware',
+    # فشرده‌سازی پاسخ‌ها: لیست‌های بزرگ چند برابر سبک‌تر و سریع‌تر به مرورگر می‌رسند
+    'django.middleware.gzip.GZipMiddleware',
+    'core.slow_log.SlowRequestLogMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
@@ -65,6 +68,7 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    'leads.note_required.NoteRequiredMiddleware',
 ]
 
 ROOT_URLCONF = 'core.urls'

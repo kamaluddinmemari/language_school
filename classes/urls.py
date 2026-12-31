@@ -1,6 +1,7 @@
 from django.urls import path
 from .views import (
     ClassRequestListCreateView,
+    PrintedClassRequestsView,
     ClassRequestDetailView,
     AssignTeachersView,
     DirectAssignClassView,
@@ -28,6 +29,7 @@ urlpatterns = [
     path('classes/pending-private-popup/', PendingPrivateClassRequestsView.as_view(), name='class_pending_private_popup'),
     path('classes/pending-private-popup/mark-seen/', MarkClassRequestsSeenView.as_view(), name='class_pending_private_popup_seen'),
     path('classes/', ClassRequestListCreateView.as_view(), name='class_list'),
+    path('classes/printed/', PrintedClassRequestsView.as_view(), name='class_printed'),
     path('classes/stats/', ClassStatsView.as_view(), name='class_stats'),
     path('classes/<int:pk>/', ClassRequestDetailView.as_view(), name='class_detail'),
     path('classes/<int:pk>/assign/', AssignTeachersView.as_view(), name='class_assign'),

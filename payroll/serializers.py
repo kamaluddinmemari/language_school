@@ -82,11 +82,12 @@ class MonthlyPayrollSerializer(serializers.ModelSerializer):
     holiday_work_pay = serializers.ReadOnlyField()
     performance_bonus_explanation = serializers.ReadOnlyField()
     user_full_name = serializers.SerializerMethodField()
+    year_end_lines = serializers.ReadOnlyField()
 
     class Meta:
         model = MonthlyPayroll
         fields = [
-            'id', 'user', 'user_full_name', 'jalali_year', 'jalali_month', 'jalali_label',
+            'id', 'user', 'user_full_name', 'jalali_year', 'jalali_month', 'jalali_label', 'year_end_lines',
             'marital_status_display', 'children_count',
             'worked_hours', 'auto_worked_hours', 'effective_worked_hours', 'minimum_monthly_hours', 'automatic_shortfall_hours', 'automatic_overtime_hours',
             'effective_undertime_hours', 'effective_overtime_hours', 'automatic_absence_days', 'work_adjustment_explanation', 'monthly_work_adjustment_deduction', 'excess_daily_leave_deduction_this_month', 'annual_shortfall_hours_this_year', 'annual_work_adjustment_deduction_this_year', 'annual_seniority_after_work_adjustment', 'annual_eidi_base_this_year', 'annual_eidi_after_work_adjustment',

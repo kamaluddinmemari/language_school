@@ -2,17 +2,23 @@ from django.urls import path
 from .views import (
     EmployeeFollowupActiveView,
     PersonFinanceStatusView,
-    NewLeadListView, NewLeadTermStatsView, NewLeadDetailView, NewLeadActionView, NewLeadRegisterView, NewLeadRegisterOptionsView,
+    WaitingListFollowupSettingView, UnregisteredFollowupStatusFilterView, NewLeadListView, NewLeadTermStatsView, NewLeadDetailView, NewLeadActionView, NewLeadRegisterView, NewLeadRegisterOptionsView,
     UnregisteredStudentListView, UnregisteredStudentDetailView, WaitingTransferView, ClearFollowupLabelsView,
     UnregisteredStudentFollowupView, UnregisteredStudentRegisterView, UnregisteredStudentRegisterOptionsView, UnregisteredStudentStatsView,
     DropoutStudentListView, DropoutStudentFollowupView,
     DebtorListView, DebtorDetailView, DebtorFollowupView, DebtorSettleView, DebtorRegisterView, DebtorRegisterOptionsView, DebtorStatsView,
     DiscountedPersonListView, DiscountedPersonDetailView, FollowupStaffListView, AutoAssignWaitingListView, EmployeeFollowupDeadlineView,
-    EmployeeFollowupTermListView, EmployeeFollowupProgressView, EmployeeFollowupRoundView, EmployeeFollowupPauseView,
+    EmployeeFollowupTermListView, EmployeeFollowupProgressView, EmployeeFollowupRoundView, EmployeeFollowupPauseView, EmployeeFollowupArchiveView,
     UnregisteredMoveOptionsView, UnregisteredMoveView,
     StudentStatusRegisterOptionsView, StudentStatusRegisterView,
 )
 from .level_test_followup import LevelTestFollowupView
+from .followup_outcomes import FollowupOutcomesView
+from .deadline_bulk import FollowupDeadlineBulkView, FollowupTitleView
+from .followup_workload import FollowupWorkloadView
+
+from .call_audit import CallAuditView
+from .note_required import FollowupNoteSettingView
 
 urlpatterns = [
     path('leads/level-test-followups/', LevelTestFollowupView.as_view(), name='level-test-followups'),
@@ -21,6 +27,9 @@ urlpatterns = [
     path('leads/new-lead-register/<int:pk>/', NewLeadRegisterView.as_view(), name='new_lead_register'),
     path('leads/new-lead-register-options/<int:pk>/', NewLeadRegisterOptionsView.as_view(), name='new_lead_register_options'),
     path('leads/new-leads/', NewLeadListView.as_view(), name='new_lead_list'),
+    path('leads/followup-outcomes/', FollowupOutcomesView.as_view(), name='followup_outcomes'),
+    path('leads/waiting-list-followup-setting/', WaitingListFollowupSettingView.as_view(), name='waiting_list_followup_setting'),
+    path('leads/unregistered-followup-status-filter/', UnregisteredFollowupStatusFilterView.as_view(), name='unregistered_followup_status_filter'),
     path('leads/new-leads-term-stats/', NewLeadTermStatsView.as_view(), name='new_lead_term_stats'),
     path('leads/new-leads/<int:pk>/', NewLeadDetailView.as_view(), name='new_lead_detail'),
     path('leads/new-leads/<int:pk>/<str:action>/', NewLeadActionView.as_view(), name='new_lead_action'),
@@ -47,13 +56,19 @@ urlpatterns = [
     path('leads/debtors/<int:pk>/register-options/', DebtorRegisterOptionsView.as_view(), name='debtor_register_options'),
     path('leads/debtors/stats/', DebtorStatsView.as_view(), name='debtor_stats'),
 
+    path('leads/followup-note-setting/', FollowupNoteSettingView.as_view(), name='followup_note_setting'),
+    path('leads/call-audit/', CallAuditView.as_view(), name='call_audit'),
     path('leads/followup-staff/', FollowupStaffListView.as_view(), name='followup_staff_list'),
     path('leads/auto-assign-waiting-list/', AutoAssignWaitingListView.as_view(), name='auto_assign_waiting_list'),
     path('leads/employee-followup-deadline/', EmployeeFollowupDeadlineView.as_view(), name='employee_followup_deadline'),
+    path('leads/followup-workload/', FollowupWorkloadView.as_view(), name='followup_workload'),
+    path('leads/employee-followup-deadline/bulk/', FollowupDeadlineBulkView.as_view(), name='employee_followup_deadline_bulk'),
+    path('leads/followup-titles/', FollowupTitleView.as_view(), name='followup_titles'),
     path('leads/employee-followup-active/', EmployeeFollowupActiveView.as_view(), name='employee_followup_active'),
     path('leads/employee-followup-round/', EmployeeFollowupRoundView.as_view(), name='employee_followup_round'),
     path('leads/employee-followup-progress/', EmployeeFollowupProgressView.as_view(), name='employee_followup_progress'),
     path('leads/employee-followup-pause/', EmployeeFollowupPauseView.as_view(), name='employee_followup_pause'),
+    path('leads/employee-followup-archive/', EmployeeFollowupArchiveView.as_view(), name='employee_followup_archive'),
     path('leads/employee-followup-terms/', EmployeeFollowupTermListView.as_view(), name='employee_followup_terms'),
     path('leads/discounts/', DiscountedPersonListView.as_view(), name='discounted_person_list'),
     path('leads/discounts/<int:pk>/', DiscountedPersonDetailView.as_view(), name='discounted_person_detail'),

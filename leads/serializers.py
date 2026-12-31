@@ -680,16 +680,16 @@ class UnregisteredStudentSerializer(serializers.ModelSerializer):
         model = UnregisteredStudent
         fields = [
             'id', 'first_name', 'last_name', 'class_level', 'national_code', 'phone', 'tuition_price', 'current_tuition', 'row_description',
-            'status', 'status_display', 'followup_category', 'not_coming', 'contacted', 'no_answer', 'last_change_text', 'last_change_at_jalali', 'registered_at', 'registered_at_jalali',
+            'status', 'status_display', 'followup_category', 'not_coming', 'contacted', 'no_answer', 'in_class', 'last_change_text', 'last_change_at_jalali', 'registered_at', 'registered_at_jalali',
             'followup_count', 'last_followup_at_jalali', 'latest_level', 'suggested_level', 'followups', 'respondent', 'respondent',
-            'submitted_by_name', 'term', 'term_title', 'claims_registered', 'claim_reviewed',
+            'submitted_by_name', 'refund_label', 'term', 'term_title', 'claims_registered', 'claim_reviewed',
             'is_dropout', 'dropout_from_term', 'dropout_from_term_title',
             'is_misplaced', 'misplaced_from_slot', 'misplaced_class_number', 'attendance_transfer', 'relocation_note',
             'also_debtor', 'also_debtor_amount', 'also_debtor_text', 'also_debtor_book', 'previous_debtor_ids', 'assigned_to', 'assigned_to_name', 'gender', 'has_current_class',
             'class_slot', 'class_slot_number', 'class_slot_level', 'class_slot_day', 'class_slot_time', 'class_slot_teacher', 'class_status', 'class_status_text', 'class_true_text',
             'created_at', 'created_at_jalali', 'updated_at', 'move_direction', 'moved_at', 'moved_at_jalali',
         ]
-        read_only_fields = ['status', 'registered_at', 'created_at', 'updated_at', 'is_dropout', 'dropout_from_term', 'is_misplaced', 'misplaced_from_slot', 'attendance_transfer', 'relocation_note', 'move_direction', 'moved_at', 'no_answer', 'last_change_text']
+        read_only_fields = ['status', 'registered_at', 'created_at', 'updated_at', 'is_dropout', 'dropout_from_term', 'is_misplaced', 'misplaced_from_slot', 'attendance_transfer', 'relocation_note', 'move_direction', 'moved_at', 'no_answer', 'in_class', 'last_change_text', 'refund_label']
 
     def get_submitted_by_name(self, obj):
         if not obj.submitted_by:

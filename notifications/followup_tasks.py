@@ -50,10 +50,11 @@ def _terms():
 
 def _desired():
     from class_management.models import ClassSurveyResponse, DropoutExtractFollowUp, MissedExamFollowup
-    from class_management.carryover import registered_national_codes
+    from leads.dropout_progress import dropout_followup_ids
     from leads.models import Debtor, EmployeeFollowupDeadlineRule, NewLead, UnregisteredStudent
     kinds = EmployeeFollowupDeadlineRule.FollowupType
-    labels = dict(kinds.choices)
+    from leads.followup_titles import followup_titles
+    labels = followup_titles()
     terms = _terms()
     rules = {}
     for rule in EmployeeFollowupDeadlineRule.objects.filter(term__in=[t.pk for t in terms]).prefetch_related('assigned_employees'):
@@ -62,13 +63,13 @@ def _desired():
         if key not in rules or not rule.is_recurring:
             rules[key] = rule
     groups = []  # (نوع، ترم یا None، {کارمند: تعداد})
-    groups.append((kinds.WAITING_LIST, None, _counts(NewLead.objects.filter(lt_listed_at__isnull=True).exclude(status=NewLead.Status.CANCELLED))))
+    groups.append((kinds.WAITING_LIST, None, _counts(NewLead.objects.exclude(status__in=[NewLead.Status.CANCELLED, NewLead.Status.REGISTERED]))))
     for term in terms:
         groups += [
             (kinds.UNREGISTERED, term, _counts(UnregisteredStudent.objects.filter(term_id=term.pk).exclude(status=UnregisteredStudent.Status.REGISTERED))),
             (kinds.DEBTORS, term, _counts(Debtor.objects.filter(term_id=term.pk).exclude(status=Debtor.Status.SETTLED))),
-            (kinds.CONSECUTIVE_DROPOUTS, term, _counts(DropoutExtractFollowUp.objects.filter(term_id=term.pk).exclude(not_coming=True).exclude(
-                national_code__in=registered_national_codes(term.pk)))),
+            (kinds.CONSECUTIVE_DROPOUTS, term, _counts(DropoutExtractFollowUp.objects.filter(
+                pk__in=dropout_followup_ids(term.pk, {'assigned_to__isnull': False})).exclude(not_coming=True))),
             (kinds.CLASS_SURVEY, term, _counts(ClassSurveyResponse.objects.filter(survey_list__term_id=term.pk))),
             (kinds.MISSED_EXAM, term, _counts(MissedExamFollowup.objects.filter(term_id=term.pk))),
             (kinds.LEVEL_TEST, term, _counts(NewLead.objects.filter(lt_listed_at__isnull=False, term_id=term.pk, status=NewLead.Status.PENDING))),
@@ -178,7 +179,7 @@ def upcoming_followup_deadline_alerts():
     from class_management.models import Term
     import copy
     explicit_terms = {(rule.term_id, rule.followup_type) for rule in rules if not rule.is_recurring}
-    candidates = list(rules)
+    candidates = [r for r in rules if not (r.is_recurring and (r.term_id, r.followup_type) in explicit_terms)]
     for rule in rules:
         if not rule.is_recurring:
             continue
@@ -192,7 +193,15 @@ def upcoming_followup_deadline_alerts():
             candidates.append(preview)
     from leads.models import EmployeeFollowupPause
     paused = set(EmployeeFollowupPause.objects.values_list('term_id', 'followup_type'))
-    labels = dict(EmployeeFollowupDeadlineRule.FollowupType.choices)
+    from leads.followup_titles import followup_titles
+    labels = followup_titles()
+    # بازهٔ همهٔ ددلاین‌ها برای هشدار تداخل (ددلاین تکی بر دوره‌ایِ همان عنوان مقدم است)
+    spans = {}
+    for rule in sorted(candidates, key=lambda r: not r.is_recurring):
+        start = rule.resolved_deadline_at()
+        if start and (rule.term_id, rule.followup_type) not in paused:
+            end = rule.resolved_deadline_end_at() or start
+            spans[(rule.term_id, rule.followup_type)] = (timezone.localtime(start).date(), timezone.localtime(end).date())
     for rule in candidates:
         if (rule.term_id, rule.followup_type) in paused:
             continue  # پیگیریِ موقتاً غیرفعال هشدار تولید نمی‌کند
@@ -227,6 +236,11 @@ def upcoming_followup_deadline_alerts():
                 return template or fallback
         title = render(rule.alert_title, default_title)[:180]
         body = render(rule.alert_body, default_body)
+        own = (due_local.date(), end_due_local.date())
+        overlapping = sorted({labels.get(kind, kind) for (_term, kind), (start, end) in spans.items()
+                              if kind != rule.followup_type and start <= own[1] and end >= own[0]})
+        if overlapping:
+            body += '\n⚠ تداخل ددلاین با: ' + '، '.join(overlapping)
         task, created = DailyTask.objects.get_or_create(source_key=key, defaults={
             'title': title, 'body': body, 'link_label': 'تنظیم پیگیری این ترم',
             'link_url': f'/employee-followups?term_id={rule.term_id}&followup_type={rule.followup_type}',

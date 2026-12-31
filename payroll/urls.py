@@ -1,3 +1,4 @@
+from .recruitment import RecruitmentReportView
 from django.urls import path
 from .views import (
     EmployeeProfileListCreateView, EmployeeProfileDetailView,
@@ -10,9 +11,12 @@ from .views import (
     OfficialHolidayListCreateView, OfficialHolidayDetailView, HolidayWorkAssignmentListCreateView, HolidayWorkAssignmentDetailView,
     EmployeePerformanceSettingsView, EmployeePerformanceRecordListCreateView, EmployeePerformanceRecordDetailView,
     EmployeePerformanceSummaryView, FollowupTodayQuotaView, EmployeePerformanceApplyPayslipView, EmployeePerformanceRecalculateView,
+    YearEndSettlementView,
 )
 
 urlpatterns = [
+    path('recruitment-report/', RecruitmentReportView.as_view(), name='recruitment_report'),
+    path('year-end/', YearEndSettlementView.as_view(), name='year_end_settlement'),
     path('employee-profiles/', EmployeeProfileListCreateView.as_view(), name='employee_profile_list'),
     path('employee-profiles/<int:pk>/', EmployeeProfileDetailView.as_view(), name='employee_profile_detail'),
 

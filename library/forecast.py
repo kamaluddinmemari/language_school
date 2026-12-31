@@ -61,11 +61,23 @@ def normalize_level(value):
     return re.sub(r'[\s\-_]+', '', str(value or '').strip().lower())
 
 
+def _team_level_from_title(title):
+    normalized = str(title or '').strip().lower().translate(
+        str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789')
+    )
+    match = re.search(r'(?:team|teen|تیم)\s*[-_#]?\s*(1[0-5]|[1-9])\b', normalized)
+    return f'teen{match.group(1)}' if match else None
+
+
 def default_levels_for_title(title):
     t = str(title or '').strip().lower()
     if not t:
         return []
+    t = t.translate(str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))
     compact = re.sub(r'\s+', ' ', t)
+    team_level = _team_level_from_title(compact)
+    if team_level:
+        return [team_level]
     num = re.search(r'(\d)', compact)
     n = int(num.group(1)) if num else None
     if re.search(r'ev[oa][lk]ve', compact):
@@ -101,9 +113,40 @@ def parse_levels(text):
     return [normalize_level(x) for x in re.split(r'[,،;\n]+', str(text or '')) if normalize_level(x)]
 
 
-def levels_for_book(book):
+def own_levels_for_book(book):
+    """سطحی که خودِ کتاب در آن خوانده می‌شود (برای داستان‌ها)."""
     stored = parse_levels(getattr(book, 'forecast_levels', ''))
     return stored if stored else [normalize_level(x) for x in default_levels_for_title(book.title)]
+
+
+def is_story(book):
+    if book.category == 'story':
+        return True
+    title = str(book.title or '').strip().lower()
+    return book.category == 'other' and (
+        _team_level_from_title(title) is not None
+        or any(re.search(pattern, title) for pattern, _ in STORY_RULES)
+    )
+
+
+def previous_level(code):
+    """یک سطح پایین‌تر در همان ردهٔ سنی؛ برای اولین سطح همان خودش."""
+    from level_tests.models import StandardLevel
+    key = normalize_level(code)
+    ordered = [(lv.age_group, normalize_level(lv.code)) for lv in StandardLevel.objects.all().order_by('age_group', 'order', 'code')]
+    for i, (group, value) in enumerate(ordered):
+        if value == key:
+            return ordered[i - 1][1] if i and ordered[i - 1][0] == group else key
+    return key
+
+
+def levels_for_book(book):
+    """سطح‌هایی که افرادشان برای سفارش این کتاب شمرده می‌شوند: یک سطح پایین‌تر از سطح کتاب.
+
+    کتاب‌های درسی از قبل با سطح مرزیِ پایین‌تر تعریف شده‌اند؛ داستان‌ها اینجا یک سطح پایین می‌روند.
+    """
+    levels = own_levels_for_book(book)
+    return [previous_level(x) for x in levels] if is_story(book) else levels
 
 
 def ordered_terms():
@@ -217,6 +260,45 @@ def preregistration_sales(ctx):
                     .values('book_id').annotate(total=Sum('quantity')))
             result = {row['book_id']: int(row['total'] or 0) for row in rows}
     ctx['_prereg_sales'] = result
+    return result
+
+
+def books_by_level():
+    """{سطح: [عنوان کتاب‌های همان سطح]} — با همان قاعدهٔ «سطح‌های پوشش‌داده‌شده» در جدول سفارش کتاب."""
+    from level_tests.models import StandardLevel
+    from .models import Book
+    position = {normalize_level(lv.code): i for i, lv in enumerate(StandardLevel.objects.all().order_by('age_group', 'order', 'code'))}
+
+    def group_of(key):
+        return level_group(key) or ('single', key)
+
+    members = {}
+    for key in position:
+        members.setdefault(group_of(key), []).append(key)
+    order = sorted(members, key=lambda g: position[members[g][0]])
+
+    def next_group(group):
+        at = order.index(group)
+        return order[at + 1] if at + 1 < len(order) and order[at + 1][0] == group[0] else None
+
+    result = {}
+    for book in Book.objects.all():
+        keys = [k for k in levels_for_book(book) if k in position]
+        covered = set()
+        for key in keys:
+            if is_story(book):
+                covered.add(key)
+                continue
+            start = group_of(key)
+            if key == members[start][-1] and next_group(start):
+                start = next_group(start)
+            groups = [start]
+            if 'oxford' in str(book.title).lower() and next_group(start):
+                groups.append(next_group(start))
+            for group in groups:
+                covered.update(members[group])
+        for key in covered:
+            result.setdefault(key, []).append(book.title)
     return result
 
 

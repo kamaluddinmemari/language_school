@@ -428,11 +428,13 @@ class DropoutExtractFollowUpView(APIView):
     @staticmethod
     def _payload(item):
         return {
+            'id': item.pk,
             'national_code': item.national_code,
             'assigned_to': item.assigned_to_id,
             'contacted': item.contacted,
             'no_answer': item.no_answer,
             'not_coming': item.not_coming,
+            'in_class': item.in_class,
             'contacted_at': item.contacted_at.isoformat() if item.contacted_at else '',
             'note': item.note,
             'last_change_text': item.last_change_text,
@@ -462,7 +464,7 @@ class DropoutExtractFollowUpView(APIView):
         no_answer_for = request.query_params.get('no_answer_for')
         if no_answer_for:
             # همهٔ افرادی که پاسخگو نبودند، برای این کارمند (از همهٔ لیست‌های ذخیره‌شده)
-            qs = DropoutExtractFollowUp.objects.filter(assigned_to_id=no_answer_for, no_answer=True).select_related('saved_list').order_by('-contacted_at')
+            qs = DropoutExtractFollowUp.objects.filter(assigned_to_id=no_answer_for, no_answer=True).prefetch_related('saved_list').order_by('-contacted_at')
             term_id = request.query_params.get('term_id')
             if term_id:
                 qs = qs.filter(term_id=term_id)
@@ -476,6 +478,7 @@ class DropoutExtractFollowUpView(APIView):
                         continue
                     row = next((r for r in (item.saved_list.rows or []) if isinstance(r, dict) and str(r.get('key')) == str(item.national_code)), {}) or {}
                 people.append({
+                    'id': item.pk,
                     'national_code': item.national_code,
                     'saved_list_id': item.saved_list_id, 'term_id': item.term_id, 'mode': item.mode,
                     'first_name': row.get('first_name', ''), 'last_name': row.get('last_name', ''),
@@ -490,22 +493,22 @@ class DropoutExtractFollowUpView(APIView):
         if assigned:
             # لیست‌های ذخیره‌شده‌ای که ردیفی به این کارمند ارجاع شده است (بیشترین ردیف اول)
             from django.db.models import Count
-            from .dropout_reference import reference_rows
+            from leads.dropout_progress import active_codes, list_order
             qs = DropoutExtractFollowUp.objects.filter(assigned_to_id=assigned, saved_list__isnull=False)
             term_id = request.query_params.get('term_id')
             if term_id:
                 qs = qs.filter(saved_list__term_id=term_id)
-            active_pairs = set()
+            active_pairs, modes = set(), {}
             for saved_id, saved_term_id in qs.values_list('saved_list_id', 'saved_list__term_id').distinct():
-                saved = DropoutExtractList.objects.get(pk=saved_id)
-                active_codes = {str(row.get('national_code')) for row in reference_rows(saved) if not row.get('is_confirmed')}
-                active_pairs.update((saved_id, code) for code in active_codes)
+                saved = DropoutExtractList.objects.select_related('term').get(pk=saved_id)
+                modes[saved_id] = saved.mode
+                active_pairs.update((saved_id, code) for code in active_codes(saved))
             rows = []
             for saved_id, saved_name in qs.values_list('saved_list_id', 'saved_list__name').distinct():
                 count = qs.filter(saved_list_id=saved_id, national_code__in=[code for pair_id, code in active_pairs if pair_id == saved_id]).count()
                 if count:
                     rows.append({'saved_list_id': saved_id, 'saved_list__name': saved_name, 'n': count})
-            rows.sort(key=lambda row: (-row['n'], -row['saved_list_id']))
+            rows.sort(key=lambda row: list_order(modes[row['saved_list_id']], row['n'], row['saved_list_id']))
             unsaved = DropoutExtractFollowUp.objects.filter(assigned_to_id=assigned, saved_list__isnull=True)
             if term_id:
                 unsaved = unsaved.filter(term_id=term_id)
@@ -519,9 +522,8 @@ class DropoutExtractFollowUpView(APIView):
         staff = User.objects.filter(role__in=('admin', 'office', 'employee'), is_active=True).order_by('first_name', 'last_name')
         items = DropoutExtractFollowUp.objects.filter(saved_list=saved) if saved else DropoutExtractFollowUp.objects.filter(term=term, mode=mode, saved_list__isnull=True)
         if saved and request.query_params.get('include_registered') != '1':
-            from .dropout_reference import reference_rows
-            active_codes = {str(row.get('national_code')) for row in reference_rows(saved) if not row.get('is_confirmed')}
-            items = items.filter(national_code__in=active_codes)
+            from leads.dropout_progress import active_codes
+            items = items.filter(national_code__in=active_codes(saved))
         return Response({
             'items': {i.national_code: self._payload(i) for i in items},
             'staff': [{'id': u.id, 'name': (f'{u.first_name} {u.last_name}'.strip() or u.username)} for u in staff],
@@ -584,16 +586,25 @@ class DropoutExtractFollowUpView(APIView):
                         item.contacted_at = None
                 if 'not_coming' in row:
                     item.not_coming = bool(row.get('not_coming'))
+                if 'in_class' in row:
+                    item.in_class = bool(row.get('in_class'))
+                    if item.in_class:
+                        item.contacted = item.no_answer = item.not_coming = False
+                        item.contacted_at = timezone.now()
                 if 'note' in row:
                     item.note = str(row.get('note') or '')[:2000]
-                state_changed = any(k in row for k in ('contacted', 'no_answer', 'not_coming'))
+                state_changed = any(k in row for k in ('contacted', 'no_answer', 'not_coming', 'in_class'))
                 if state_changed:  # تغییر مستقیم همین لیست؛ برچسبِ قبلیِ «از طرف دیگر» پاک می‌شود
                     item.last_change_at, item.last_change_text = None, ''
                 item.updated_by = request.user
                 item.save()
+                new_try = bool(row.get('no_answer'))
+                if new_try:
+                    from leads.no_answer import record
+                    record('consecutive-dropouts', item.pk, request.user)
                 if state_changed:
                     from leads.followup_sync import sync_from_dropout
-                    sync_from_dropout(item, saved, request.user)
+                    sync_from_dropout(item, saved, request.user, new_try=new_try)
                 if 'assigned_to' in row:  # ارجاعِ بعد از تماس (یا تغییر پیگیر) هم به لیست بالا برسد
                     from leads.followup_sync import assign_from_dropout
                     assign_from_dropout(item, saved, previous_assignee_id)
@@ -682,7 +693,7 @@ class DropoutExtractListView(APIView):
             registered_count = registered_total(saved, rows)
             # لیست اصلی (include_registered=1) ثبت‌نام‌شده‌ها را هم نشان می‌دهد؛ لیست کارمند آن‌ها را حذف می‌کند.
             if request.query_params.get('include_registered') != '1':
-                rows = [row for row in rows if not row.get('is_confirmed')]
+                rows = [row for row in rows if not row.get('is_confirmed') and not row.get('withdrawn_hidden')]
             return Response({
                 'id': saved.id, 'name': saved.name, 'mode': saved.mode, 'term_id': saved.term_id,
                 'meta': saved.meta, 'rows': rows, 'registered_count': registered_count, 'created_at': saved.created_at.isoformat(),
@@ -1502,6 +1513,9 @@ class DropoutExtractListRefreshConfirmView(APIView):
                 meta['manual_registered_log'] = log
             saved.meta = meta
             saved.save(update_fields=['rows', 'meta'])
+            if request.data.get('b_source') == 'excel' and isinstance(request.data.get('b_rows'), list):
+                from .withdrawals import remember_excel  # «فهرست قبلی» برای مقایسهٔ دفعهٔ بعد
+                remember_excel(saved, request.data['b_rows'])
 
         return Response({
             'added_count': len(added_rows), 'manual_added_count': 0,

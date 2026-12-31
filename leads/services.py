@@ -73,6 +73,14 @@ def mark_student_registered(student, term):
             record.save(update_fields=['status', 'registered_at', 'updated_at'])
 
 
+def auto_register_waiting_leads_throttled(seconds=300):
+    """برای صفحه‌هایی که مدام تازه می‌شوند؛ ثبت‌نام‌های جدید خودشان از طریق signal فوراً اعمال می‌شوند."""
+    from django.core.cache import cache
+    if not cache.add('auto_register_waiting_run', 1, seconds):
+        return 0
+    return auto_register_waiting_leads()
+
+
 def auto_register_waiting_leads():
     """
     هر فردِ «در انتظار پیگیری» در لیست انتظار ورودی‌های جدید که (از هر راهی: ثبت در کلاس، ثبت‌نام مستقیم، اپ،
@@ -81,7 +89,10 @@ def auto_register_waiting_leads():
     """
     from class_management.models import ClassSlotEnrollment, get_current_term
     from .models import NewLead, normalize_national_code, normalize_phone
-    pending = list(NewLead.objects.filter(status=NewLead.Status.PENDING).select_related('term'))
+    # تعیین‌سطح‌شده‌ای که «نمی‌آید» ثبت شده ولی بعداً ثبت‌نام کرده هم خارج می‌شود
+    from django.db.models import Q
+    open_q = Q(status=NewLead.Status.PENDING) | Q(status=NewLead.Status.CANCELLED, lt_listed_at__isnull=False)
+    pending = list(NewLead.objects.filter(open_q).select_related('term'))
     if not pending:
         return 0
     fallback_term = get_current_term()
@@ -122,7 +133,7 @@ def auto_register_waiting_leads():
         if reached is not None and reached >= need:
             done.append(lead.id)
     if done:
-        NewLead.objects.filter(id__in=done, status=NewLead.Status.PENDING).update(
+        NewLead.objects.filter(open_q, id__in=done).update(
             status=NewLead.Status.REGISTERED, registered_at=timezone.now(), no_response=False,
         )
     return len(done)

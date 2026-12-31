@@ -350,6 +350,9 @@ class MissedExamFollowupView(APIView):
             if row.completed and not row.respondent_name: return Response({'error':'نام فرد پاسخگو را وارد کنید'},status=400)
             row.completed_by=request.user if row.completed else None
             row.save()
+            if row.no_answer:
+                from leads.no_answer import record
+                record('missed-exam', row.pk, request.user)
             _sync_missed_exam_archive(row.term_id)
         elif action == 'update':
             if not _can_manage(request.user): return Response({'error':'دسترسی ویرایش ندارید'},status=403)

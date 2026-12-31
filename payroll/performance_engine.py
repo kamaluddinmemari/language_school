@@ -208,7 +208,8 @@ def collect_progress(user, term, end, now):
 
     cutoff = min(_end_of_day(end), now)
     deadlines = []
-    labels = dict(EmployeeFollowupDeadlineRule.FollowupType.choices)
+    from leads.followup_titles import followup_titles
+    labels = followup_titles()
     for rule in EmployeeFollowupDeadlineRule.objects.filter(term=term, enabled=True).prefetch_related('assigned_employees'):
         explicit = rule.assigned_employees.filter(pk=user.id).exists()
         shared = not rule.assigned_employees.exists() and stats.get(rule.followup_type, (0, 0, 0))[0] > 0
@@ -237,10 +238,12 @@ def collect_dropout(user, term, start, end, now):
     if not term:
         return ps.score_dropout(0, 0, 0, 0)
     from class_management.models import DropoutExtractFollowUp
+    from leads.dropout_progress import dropout_followup_ids
     from class_management.carryover import registered_national_codes
     from leads.models import DropoutFollowup
     cutoff = min(_end_of_day(end), now)
-    rows = list(DropoutExtractFollowUp.objects.filter(term=term, assigned_to=user, not_coming=False))
+    rows = list(DropoutExtractFollowUp.objects.filter(
+        pk__in=dropout_followup_ids(term.pk, {'assigned_to_id': user.id}), not_coming=False))
     registered = set(registered_national_codes(term.id))
     contacted = no_answer = recovered = 0
     for row in rows:

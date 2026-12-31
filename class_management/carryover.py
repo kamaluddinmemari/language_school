@@ -251,6 +251,8 @@ def list_registration_status(saved):
     by_student = {}
     for e in ClassSlotEnrollment.objects.filter(class_slot__term_id=saved.term_id, student_id__in=list(by_id.keys())):
         by_student.setdefault(e.student_id, []).append(e)
+    from .models import TermWithdrawal
+    withdrawn = {w.student_id: w.get_reason_display() for w in TermWithdrawal.objects.filter(term_id=saved.term_id)}
     result = {}
     for row in rows:
         user = by_id.get(row.get('student_id')) or by_code.get(digits(row.get('national_code'))) or by_phone.get(digits(row.get('phone')))
@@ -263,6 +265,8 @@ def list_registration_status(saved):
             label = 'در انتظار تأیید پرداخت'
         else:
             label = 'ثبت‌نام نشده'
+        if user and user.pk in withdrawn and label == 'ثبت‌نام نشده':
+            label = f'حذف شد: {withdrawn[user.pk]}'
         result[row.get('key')] = label
     return result
 

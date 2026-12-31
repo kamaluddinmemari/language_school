@@ -313,6 +313,7 @@ class NewLead(models.Model):
 
 
 class NewLeadFollowup(models.Model):
+    answered = models.BooleanField(default=True)
     """هر بار پیگیری یک سرنخ لیست انتظار — بدون محدودیت تعداد؛ تاریخ و ساعت هر بار ثبت می‌شود"""
     lead = models.ForeignKey(NewLead, on_delete=models.CASCADE, related_name='followups')
     followed_up_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
@@ -360,6 +361,7 @@ class UnregisteredStudent(models.Model):
     not_coming = models.BooleanField(default=False, help_text='علامت‌گذاری شده که فرد کلاً نمی‌آید')
     contacted = models.BooleanField(default=False, help_text='برای این فرد تماس گرفته شده است')
     no_answer = models.BooleanField(default=False)  # «فرد جواب نداد»
+    in_class = models.BooleanField(default=False)  # «فرد سر کلاس است» (قطعاً می‌آید؛ در جذب حساب نمی‌شود)
     last_change_at = models.DateTimeField(null=True, blank=True)
     last_change_text = models.CharField(max_length=255, blank=True, default='')  # همگام‌سازی/جابه‌جایی/اپ
     respondent = models.CharField(max_length=10, blank=True, default='', choices=[('self', 'خود فرد'), ('father', 'پدر'), ('mother', 'مادر')], help_text='فرد پاسخ‌گو در تماس')
@@ -415,6 +417,8 @@ class UnregisteredStudent(models.Model):
         User, on_delete=models.SET_NULL, null=True, blank=True, related_name='assigned_unregistered_students',
         help_text='کارمندی که پیگیری این فرد به او سپرده شده است',
     )
+    # برچسب «استرداد وجه» برای کسی که ثبت‌نام ترم قبلش برگشت خورده است
+    refund_label = models.CharField(max_length=255, blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -428,6 +432,11 @@ class UnregisteredStudent(models.Model):
 
     def save(self, *args, **kwargs):
         self.identity_key = build_identity_key(self.national_code, self.phone, self.first_name, self.last_name, self.class_level)
+        # هر نتیجهٔ تازهٔ دیگری وضعیت «سر کلاس است» را برمی‌دارد
+        if getattr(self, 'in_class', False) and (self.contacted or self.no_answer or self.not_coming):
+            self.in_class = False
+            if kwargs.get('update_fields') is not None:
+                kwargs['update_fields'] = list(kwargs['update_fields']) + ['in_class']
         super().save(*args, **kwargs)
 
     @property
@@ -711,6 +720,8 @@ class EmployeeFollowupDeadlineRule(models.Model):
         MISSED_EXAM = 'missed-exam', 'پیگیری دانش‌آموزانی که امتحان نداده‌اند'
         LEVEL_TEST = 'level-test-unregistered', 'پیگیری افراد تعیین سطح شده و ثبت‌نام نکرده'
 
+    NOWRUZ_GRACE_DAYS = 5
+
     term = models.ForeignKey(
         'class_management.Term', on_delete=models.CASCADE,
         related_name='employee_followup_deadline_rules',
@@ -745,6 +756,13 @@ class EmployeeFollowupDeadlineRule(models.Model):
     class Meta:
         constraints = [models.UniqueConstraint(fields=['term', 'followup_type', 'is_recurring'], name='unique_employee_followup_deadline_per_scope')]
 
+    def _date_limit(self):
+        """ددلاین تاریخ‌دار تا جلسهٔ اول ترم بعد مجاز است (تعطیلات بین دو ترم هم جزو بازه است)."""
+        following = type(self.term).objects.filter(start_date__gt=self.term.start_date).order_by('start_date', 'id').first()
+        if following and (not self.term.end_date or following.start_date > self.term.end_date):
+            return following.start_date
+        return self.term.end_date
+
     def resolved_deadline_at(self):
         if not self.enabled:
             return None
@@ -758,8 +776,9 @@ class EmployeeFollowupDeadlineRule(models.Model):
             slot = self.reference_slot or self.term.class_slots.order_by('id').first()
             dates = attendance_session_dates_for_slot(slot, session_count=max(15, int(self.deadline_session_number))) if slot else []
             due_date = dates[int(self.deadline_session_number) - 1] if len(dates) >= int(self.deadline_session_number) else None
-        if self.term.end_date and due_date and due_date > self.term.end_date:
-            due_date = self.term.end_date
+        limit = self._date_limit() if self.mode == self.Mode.DATE else self.term.end_date
+        if limit and due_date and due_date > limit:
+            due_date = limit
         if not due_date:
             return None
         from datetime import datetime
@@ -787,8 +806,18 @@ class EmployeeFollowupDeadlineRule(models.Model):
             end_date = dates[number - 1] if len(dates) >= number else None
             if end_term and end_term.end_date and end_date and end_date > end_term.end_date:
                 end_date = end_term.end_date
-        if self.term.end_date and end_date and end_date > self.term.end_date and self.mode != self.Mode.TERM_SESSION:
-            end_date = self.term.end_date
+        limit = self._date_limit() if self.mode == self.Mode.DATE else self.term.end_date
+        if limit and end_date and end_date > limit and self.mode != self.Mode.TERM_SESSION:
+            end_date = limit
+        # ترم ۸: بعد از آن تعطیلات نوروز است؛ ددلاین حداکثر تا ۵ روز پس از پایان ترم
+        if self.term.term_number == 8 and self.term.end_date:
+            from datetime import timedelta
+            last = self.term.end_date + timedelta(days=self.NOWRUZ_GRACE_DAYS)
+            wraps = (self.mode == self.Mode.TERM_SESSION and self.deadline_end_session_number
+                     and self.deadline_end_session_number < int(self.deadline_session_number or 1))
+            reaches_end = self.mode == self.Mode.TERM_SESSION and int(self.deadline_end_session_number or 0) >= 15
+            if wraps or reaches_end or (end_date and end_date > last):
+                end_date = last
         if not end_date:
             return None
         from datetime import datetime
@@ -820,6 +849,7 @@ class EmployeeFollowupRound(models.Model):
     completed_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name='+', help_text='کاربری که تمام شدن این دور را ثبت کرده است')
     closed_at = models.DateTimeField(null=True, blank=True)
     closed_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    reset_by_admin = models.BooleanField(default=False, help_text='مدیر ارجاع‌ها را برداشته؛ تابلوی اتمام کار این دور دیگر نمایش داده نمی‌شود')
 
     class Meta:
         ordering = ['-completed_at']
@@ -834,3 +864,105 @@ class EmployeeFollowupPause(models.Model):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['term', 'followup_type'], name='unique_employee_followup_pause')]
+
+
+class FollowupTitle(models.Model):
+    """عنوان دلخواهِ هر کارت پیگیری (خالی/نبودن ردیف = عنوان پیش‌فرض)."""
+    followup_type = models.CharField(max_length=30, unique=True)
+    title = models.CharField(max_length=120)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class CallAudit(models.Model):
+    """تماسِ انتخاب‌شده برای رضایت‌سنجی تصادفی و بازخورد فرد."""
+    FEEDBACK = [('satisfied', 'راضی'), ('unsatisfied', 'ناراضی'), ('not_contacted', 'تماسی گرفته نشده')]
+    employee = models.ForeignKey('accounts.User', on_delete=models.CASCADE, related_name='+')
+    category = models.CharField(max_length=30)
+    source_id = models.PositiveIntegerField()
+    name = models.CharField(max_length=150, blank=True)
+    phone = models.CharField(max_length=20, blank=True)
+    called_at = models.DateTimeField()
+    feedback = models.CharField(max_length=15, blank=True, choices=FEEDBACK)
+    note = models.CharField(max_length=300, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class FollowupNoteRequirement(models.Model):
+    followup_type = models.CharField(max_length=40, unique=True)
+    required = models.BooleanField(default=False)
+    required_admin = models.BooleanField(default=False)
+    # استثنای هر کارمند: {"شناسه": true=الزامی | false=اختیاری}؛ نبودن = طبق تنظیم کلی
+    user_overrides = models.JSONField(default=dict, blank=True)
+
+
+class CallNote(models.Model):
+    followup_type = models.CharField(max_length=40)
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='+')
+    note = models.CharField(max_length=500)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+
+class WaitingListFollowupSetting(models.Model):
+    """تنظیم سراسری پیگیری لیست انتظار: نمایش فقط افرادی که کلاس مناسب دارند."""
+    only_matching = models.BooleanField(default=False)
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+
+
+class UnregisteredFollowupStatusFilter(models.Model):
+    """تنظیم مشترک وضعیت‌های قابل‌نمایش در فهرست ثبت‌نام‌نشده‌های تخصیص‌یافته."""
+    selected_statuses = models.JSONField(default=list, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+
+
+class FollowupNoAnswerLog(models.Model):
+    """هر بار ثبت «پاسخگو نبود» (در همهٔ بخش‌ها)؛ برای «بار دوم» و پیشرفت تماس مجدد."""
+    kind = models.CharField(max_length=30)
+    row_id = models.PositiveIntegerField()
+    created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [models.Index(fields=['kind', 'row_id'], name='fu_noanswer_kind_row')]
+
+
+class StudentLevelChange(models.Model):
+    """تاریخچهٔ تغییر سطح دانش‌آموز (از هر جای برنامه)؛ آخرین سطح ثبت‌شده ملاک است."""
+    student = models.ForeignKey(User, on_delete=models.CASCADE, related_name='level_changes')
+    level = models.CharField(max_length=50)
+    changed_at = models.DateTimeField(auto_now_add=True)
+
+
+class EmployeeFollowupState(models.Model):
+    """تغییر دستی وضعیت «اتمام» توسط مدیر؛ فقط نمایشِ وضعیت کارت را عوض می‌کند (نه ارجاع‌ها و نتایج)."""
+    term = models.ForeignKey('class_management.Term', on_delete=models.CASCADE, related_name='+')
+    followup_type = models.CharField(max_length=30)
+    employee = models.ForeignKey(User, null=True, blank=True, on_delete=models.CASCADE, related_name='+', help_text='خالی = کارت کلی')
+    finished = models.BooleanField(default=False)
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+
+
+class EmployeeFollowupEmployeePause(models.Model):
+    """توقف موقت یک عنوان پیگیری فقط برای یک کارمند."""
+    term = models.ForeignKey('class_management.Term', on_delete=models.CASCADE, related_name='+')
+    followup_type = models.CharField(max_length=30)
+    employee = models.ForeignKey(User, on_delete=models.CASCADE, related_name='+')
+    paused_at = models.DateTimeField(default=timezone.now)
+
+
+class EmployeeFollowupArchive(models.Model):
+    """برگهٔ بایگانی یک کارِ تمام‌شده (کلی یا یک کارمند)؛ فقط لاگ است و ارجاعی را برنمی‌دارد."""
+    term = models.ForeignKey('class_management.Term', on_delete=models.CASCADE, related_name='+')
+    followup_type = models.CharField(max_length=30)
+    employee = models.ForeignKey(User, null=True, blank=True, on_delete=models.CASCADE, related_name='+')
+    total = models.PositiveIntegerField(default=0)
+    completed = models.PositiveIntegerField(default=0)
+    completed_at_text = models.CharField(max_length=40, blank=True, default='')
+    archived_at = models.DateTimeField(default=timezone.now)
+    archived_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+
+    class Meta:
+        ordering = ['-archived_at']

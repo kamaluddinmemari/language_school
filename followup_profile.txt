@@ -1,0 +1,154 @@
+database: sqlite   term: 7   staff: 5
+rows: NewLead=100  UnregisteredStudent=1027  Debtor=2036  DropoutExtractList=1  DropoutExtractFollowUp=1417  ClassSurveyResponse=1011  ClassSlotEnrollment=2964  WeakStudent=1  LevelTest=236  FollowupQuotaItem=2570
+
+=== /api/leads/employee-followup-progress/?employee_ids=19,8,18,17,40&term_id=7
+status=200  time=2.79s  queries=136  sql=0.11s
+      2.79s own=  0.00s calls=1       \leads\note_required.py:85 __call__
+      2.78s own=  0.00s calls=1       \leads\views.py:2479 get
+      1.78s own=  0.00s calls=1       \leads\level_test_followup.py:39 sync_level_test_leads
+      1.78s own=  0.02s calls=1       \leads\level_test_followup.py:49 _sync
+      0.85s own=  0.01s calls=2       \leads\services.py:76 auto_register_waiting_leads_throttled
+      0.85s own=  0.02s calls=1       \leads\services.py:84 auto_register_waiting_leads
+      0.84s own=  0.00s calls=5       \leads\views.py:2499 _items
+      0.83s own=  0.00s calls=5       \leads\views.py:2403 _six_type_stats
+      0.48s own=  0.00s calls=5       \leads\dropout_progress.py:25 dropout_followup_ids
+      0.42s own=  0.00s calls=2       \leads\dropout_progress.py:9 active_codes
+      0.41s own=  0.02s calls=1       \class_management\dropout_reference.py:55 reference_rows
+      0.33s own=  0.01s calls=1       \class_management\carryover.py:231 list_registration_status
+      0.20s own=  0.02s calls=12851   \leads\models.py:20 normalize_digits
+      0.16s own=  0.00s calls=1       \leads\views.py:2605 _refresh_registrations
+      0.16s own=  0.01s calls=1       \leads\models.py:126 reconcile_unregistered_for_term
+  SQL x6 (0.00s): FROM "class_management_term" WHERE "class_management_term"."id" = %s ORDER BY "class_management_term"."year" DESC, "class_management_term"."term_number" ASC LIMIT 1
+  SQL x5 (0.00s): FROM "leads_waitinglistfollowupsetting" WHERE ("leads_waitinglistfollowupsetting"."only_matching" AND "leads_waitinglistfollowupsetting"."id" = %s) LIMIT 1
+  SQL x5 (0.00s): FROM "leads_newlead" WHERE ("leads_newlead"."assigned_to_id" = %s AND NOT ("leads_newlead"."status" IN (...)))
+  SQL x5 (0.00s): FROM (SELECT DISTINCT "leads_newlead"."id" AS "col1", "leads_newlead"."first_name" AS "col2", "leads_newlead"."last_name" AS "col3", "leads_newlead"."father_name" AS "col4", "leads_newlead"."national_code" AS "col5", "le
+
+=== /api/leads/employee-followup-progress/?employee_id=19&term_id=7
+status=200  time=2.32s  queries=40  sql=0.07s
+      2.32s own=  0.00s calls=1       \leads\note_required.py:85 __call__
+      2.32s own=  0.00s calls=1       \leads\views.py:2479 get
+      1.82s own=  0.00s calls=1       \leads\level_test_followup.py:39 sync_level_test_leads
+      1.82s own=  0.02s calls=1       \leads\level_test_followup.py:49 _sync
+      0.91s own=  0.01s calls=2       \leads\services.py:76 auto_register_waiting_leads_throttled
+      0.90s own=  0.02s calls=1       \leads\services.py:84 auto_register_waiting_leads
+      0.50s own=  0.00s calls=1       \leads\views.py:2499 _items
+      0.50s own=  0.00s calls=1       \leads\views.py:2403 _six_type_stats
+      0.43s own=  0.00s calls=1       \leads\dropout_progress.py:25 dropout_followup_ids
+      0.41s own=  0.00s calls=1       \leads\dropout_progress.py:9 active_codes
+      0.41s own=  0.02s calls=1       \class_management\dropout_reference.py:55 reference_rows
+      0.33s own=  0.01s calls=1       \class_management\carryover.py:231 list_registration_status
+      0.16s own=  0.02s calls=10509   \leads\models.py:20 normalize_digits
+      0.10s own=  0.01s calls=2729    \leads\level_test_followup.py:28 _keys
+      0.10s own=  0.01s calls=5254    \leads\models.py:32 normalize_phone
+  SQL x2 (0.00s): FROM "class_management_term" WHERE ("class_management_term"."start_date" IS NOT NULL AND "class_management_term"."start_date" <= %s) ORDER BY "class_management_term"."start_date" DESC, "class_management_term"."id" DESC L
+  SQL x1 (0.00s): FROM "level_tests_leveltest" LEFT OUTER JOIN "accounts_user" ON ("level_tests_leveltest"."student_id" = "accounts_user"."id") WHERE ("level_tests_leveltest"."created_at" >= %s AND "level_tests_leveltest"."status" = %s) O
+  SQL x1 (0.00s): FROM "leads_newlead" WHERE ("leads_newlead"."level_test_id" IS NOT NULL AND "leads_newlead"."lt_listed_at" IS NOT NULL) ORDER BY "leads_newlead"."created_at" DESC
+  SQL x1 (0.00s): FROM "leads_newlead" WHERE "leads_newlead"."lt_listed_at" IS NOT NULL ORDER BY "leads_newlead"."created_at" DESC
+
+=== /api/leads/employee-followup-round/?term_id=7
+status=200  time=2.71s  queries=135  sql=0.11s
+      2.70s own=  0.00s calls=1       \leads\note_required.py:85 __call__
+      2.70s own=  0.00s calls=1       \leads\views.py:2670 get
+      1.81s own=  0.00s calls=1       \leads\level_test_followup.py:39 sync_level_test_leads
+      1.81s own=  0.02s calls=1       \leads\level_test_followup.py:49 _sync
+      0.90s own=  0.01s calls=2       \leads\services.py:76 auto_register_waiting_leads_throttled
+      0.89s own=  0.02s calls=1       \leads\services.py:84 auto_register_waiting_leads
+      0.61s own=  0.00s calls=2       \leads\views.py:2403 _six_type_stats
+      0.52s own=  0.01s calls=5       \leads\dropout_progress.py:25 dropout_followup_ids
+      0.41s own=  0.00s calls=5       \leads\dropout_progress.py:9 active_codes
+      0.41s own=  0.02s calls=1       \class_management\dropout_reference.py:55 reference_rows
+      0.33s own=  0.01s calls=1       \class_management\carryover.py:231 list_registration_status
+      0.16s own=  0.02s calls=10509   \leads\models.py:20 normalize_digits
+      0.10s own=  0.01s calls=2729    \leads\level_test_followup.py:28 _keys
+      0.10s own=  0.00s calls=3       \leads\views.py:2621 _followup_querysets
+      0.10s own=  0.01s calls=5254    \leads\models.py:32 normalize_phone
+  SQL x10 (0.00s): FROM "leads_employeefollowupround" LEFT OUTER JOIN "accounts_user" T4 ON ("leads_employeefollowupround"."completed_by_id" = T4."id") WHERE ("leads_employeefollowupround"."closed_at" IS NULL AND "leads_employeefollowuprou
+  SQL x7 (0.00s): FROM "leads_employeefollowupround" LEFT OUTER JOIN "accounts_user" T4 ON ("leads_employeefollowupround"."completed_by_id" = T4."id") WHERE ("leads_employeefollowupround"."closed_at" IS NULL AND "leads_employeefollowuprou
+  SQL x5 (0.00s): FROM "class_management_term" WHERE "class_management_term"."id" = %s ORDER BY "class_management_term"."year" DESC, "class_management_term"."term_number" ASC LIMIT 1
+  SQL x5 (0.00s): FROM "class_management_dropoutextractlist" INNER JOIN "class_management_term" ON ("class_management_dropoutextractlist"."term_id" = "class_management_term"."id") WHERE "class_management_dropoutextractlist"."id" IN (...) 
+
+=== /api/employee-performance/today-quota/?term_id=7
+status=200  time=2.28s  queries=118  sql=0.08s
+      2.27s own=  0.00s calls=1       \leads\note_required.py:85 __call__
+      2.19s own=  0.00s calls=1       \payroll\views.py:885 get
+      1.28s own=  0.00s calls=1       \payroll\quota.py:396 today_quota
+      1.03s own=  0.00s calls=4       \payroll\quota.py:120 sync_items
+      0.93s own=  0.01s calls=4       \payroll\quota.py:49 _raw_items
+      0.91s own=  0.00s calls=1       \leads\views.py:2605 _refresh_registrations
+      0.91s own=  0.01s calls=1       \leads\services.py:76 auto_register_waiting_leads_throttled
+      0.90s own=  0.02s calls=1       \leads\services.py:84 auto_register_waiting_leads
+      0.47s own=  0.00s calls=4       \leads\dropout_progress.py:25 dropout_followup_ids
+      0.41s own=  0.00s calls=2       \leads\dropout_progress.py:9 active_codes
+      0.41s own=  0.02s calls=1       \class_management\dropout_reference.py:55 reference_rows
+      0.33s own=  0.01s calls=1       \class_management\carryover.py:231 list_registration_status
+      0.08s own=  0.01s calls=5051    \leads\models.py:20 normalize_digits
+      0.08s own=  0.01s calls=6228    \class_management\carryover.py:239 <lambda>
+      0.07s own=  0.00s calls=1       \payroll\quota.py:156 _windows
+  SQL x11 (0.00s): FROM "class_management_termholiday" WHERE "class_management_termholiday"."term_id" = %s ORDER BY "class_management_termholiday"."date" ASC
+  SQL x9 (0.00s): FROM "class_management_classslot" WHERE "class_management_classslot"."term_id" = %s ORDER BY "class_management_classslot"."id" ASC LIMIT 1
+  SQL x6 (0.00s): FROM "class_management_term" WHERE "class_management_term"."id" = %s LIMIT 21
+  SQL x5 (0.00s): FROM "class_management_term" WHERE "class_management_term"."id" = %s ORDER BY "class_management_term"."year" DESC, "class_management_term"."term_number" ASC LIMIT 1
+
+=== /api/employee-performance/today-quota/?term_id=7&employee_id=19
+status=200  time=1.76s  queries=72  sql=0.06s
+      1.76s own=  0.00s calls=1       \leads\note_required.py:85 __call__
+      1.75s own=  0.00s calls=1       \payroll\views.py:885 get
+      0.90s own=  0.00s calls=1       \leads\views.py:2605 _refresh_registrations
+      0.90s own=  0.01s calls=1       \leads\services.py:76 auto_register_waiting_leads_throttled
+      0.90s own=  0.02s calls=1       \leads\services.py:84 auto_register_waiting_leads
+      0.84s own=  0.00s calls=1       \payroll\quota.py:396 today_quota
+      0.65s own=  0.00s calls=1       \payroll\quota.py:120 sync_items
+      0.61s own=  0.00s calls=1       \payroll\quota.py:49 _raw_items
+      0.43s own=  0.00s calls=1       \leads\dropout_progress.py:25 dropout_followup_ids
+      0.41s own=  0.00s calls=1       \leads\dropout_progress.py:9 active_codes
+      0.41s own=  0.02s calls=1       \class_management\dropout_reference.py:55 reference_rows
+      0.33s own=  0.01s calls=1       \class_management\carryover.py:231 list_registration_status
+      0.08s own=  0.01s calls=6228    \class_management\carryover.py:239 <lambda>
+      0.08s own=  0.01s calls=5051    \leads\models.py:20 normalize_digits
+      0.07s own=  0.00s calls=1       \payroll\quota.py:156 _windows
+  SQL x11 (0.00s): FROM "class_management_termholiday" WHERE "class_management_termholiday"."term_id" = %s ORDER BY "class_management_termholiday"."date" ASC
+  SQL x9 (0.00s): FROM "class_management_classslot" WHERE "class_management_classslot"."term_id" = %s ORDER BY "class_management_classslot"."id" ASC LIMIT 1
+  SQL x6 (0.00s): FROM "class_management_term" WHERE "class_management_term"."id" = %s LIMIT 21
+  SQL x5 (0.00s): FROM "class_management_term" WHERE "class_management_term"."start_date" > %s ORDER BY "class_management_term"."start_date" ASC, "class_management_term"."id" ASC LIMIT 1
+
+=== /api/leads/followup-outcomes/?term_id=7
+status=200  time=0.50s  queries=13  sql=0.01s
+      0.50s own=  0.00s calls=1       \leads\note_required.py:85 __call__
+      0.50s own=  0.00s calls=1       \leads\followup_outcomes.py:113 get
+      0.23s own=  0.00s calls=1       \leads\followup_outcomes.py:51 _debtors
+      0.15s own=  0.00s calls=138     \leads\followup_outcomes.py:40 _unregistered
+      0.06s own=  0.00s calls=239     \leads\followup_outcomes.py:65 _dropouts
+      0.03s own=  0.00s calls=10      \leads\followup_outcomes.py:28 _leads
+      0.01s own=  0.00s calls=1       \leads\followup_outcomes.py:93 _weak
+      0.01s own=  0.00s calls=1       \leads\followup_outcomes.py:81 _surveys
+      0.00s own=  0.00s calls=1       \leads\followup_outcomes.py:87 _missed
+      0.00s own=  0.00s calls=383     \leads\followup_outcomes.py:23 _row
+      0.00s own=  0.00s calls=1       \leads\views.py:2543 _all_terms_debtors_q
+      0.00s own=  0.00s calls=1       \leads\views.py:2548 _debtors_up_to_q
+      0.00s own=  0.00s calls=749     \leads\followup_outcomes.py:25 <genexpr>
+      0.00s own=  0.00s calls=366     \leads\followup_outcomes.py:19 _name
+      0.00s own=  0.00s calls=768     \leads\followup_outcomes.py:122 <genexpr>
+  SQL x2 (0.00s): FROM "class_management_term" WHERE "class_management_term"."id" = %s ORDER BY "class_management_term"."year" DESC, "class_management_term"."term_number" ASC LIMIT 1
+  SQL x1 (0.00s): FROM "leads_newlead" LEFT OUTER JOIN "accounts_user" ON ("leads_newlead"."assigned_to_id" = "accounts_user"."id") WHERE "leads_newlead"."lt_listed_at" IS NULL ORDER BY "leads_newlead"."created_at" DESC
+  SQL x1 (0.00s): FROM "leads_newlead" LEFT OUTER JOIN "accounts_user" ON ("leads_newlead"."assigned_to_id" = "accounts_user"."id") WHERE "leads_newlead"."lt_listed_at" IS NOT NULL ORDER BY "leads_newlead"."created_at" DESC
+  SQL x1 (0.00s): FROM "leads_unregisteredstudent" LEFT OUTER JOIN "accounts_user" ON ("leads_unregisteredstudent"."assigned_to_id" = "accounts_user"."id") WHERE "leads_unregisteredstudent"."term_id" = %s ORDER BY "leads_unregisteredstude
+
+=== /api/level-tests/?pulse=1
+status=200  time=0.14s  queries=2  sql=0.00s
+      0.13s own=  0.00s calls=1       \leads\note_required.py:85 __call__
+      0.13s own=  0.00s calls=1       \level_tests\views.py:184 get
+      0.01s own=  0.00s calls=50      \level_tests\models.py:162 test_date_jalali
+      0.01s own=  0.00s calls=50      \level_tests\models.py:197 created_at_jalali
+      0.00s own=  0.00s calls=1       \level_tests\levels.py:11 get_all_level_choices
+      0.00s own=  0.00s calls=50      \level_tests\models.py:145 birth_date_jalali
+      0.00s own=  0.00s calls=50      \level_tests\models.py:151 age
+      0.00s own=  0.00s calls=292     \level_tests\serializers.py:110 _reminder_at
+      0.00s own=  0.00s calls=50      \level_tests\serializers.py:115 get_reminder_24h_due
+      0.00s own=  0.00s calls=50      \level_tests\serializers.py:116 get_reminder_2h_due
+      0.00s own=  0.00s calls=50      \level_tests\serializers.py:117 get_reminder_24h_followed_at_jalali
+      0.00s own=  0.00s calls=50      \level_tests\models.py:187 reminder_24h_followed_at_jalali
+      0.00s own=  0.00s calls=50      \level_tests\serializers.py:113 get_reminder_24h_at
+      0.00s own=  0.00s calls=50      \level_tests\models.py:204 display_evaluator_name
+      0.00s own=  0.00s calls=50      \level_tests\serializers.py:114 get_reminder_2h_at
+  SQL x1 (0.00s): FROM "level_tests_leveltest" LEFT OUTER JOIN "accounts_user" ON ("level_tests_leveltest"."evaluator_id" = "accounts_user"."id") WHERE ("level_tests_leveltest"."status" = %s OR ("level_tests_leveltest"."status" = %s AND "
+  SQL x1 (0.00s): FROM "level_tests_standardlevel" ORDER BY "level_tests_standardlevel"."age_group" ASC, "level_tests_standardlevel"."order" ASC, "level_tests_standardlevel"."code" ASC

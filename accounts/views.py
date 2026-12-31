@@ -898,6 +898,28 @@ class StudentDetailView(generics.RetrieveUpdateDestroyAPIView):
         return super().destroy(request, *args, **kwargs)
 
 
+def _withdrawal_history(student_id):
+    from class_management.models import ClassSlotEnrollment, EnrollmentRefund, TermWithdrawal
+    from leads.no_answer import jalali
+    heads = {'refund': 'فرد هزینهٔ ترم را استرداد کرده است', 'wallet': 'فرد ریزشی است؛ هزینهٔ ترم به کیف پول منتقل شده است'}
+    result, seen = [], set()
+
+    def add(term, reason, at, detail):
+        seen.add(term.pk)
+        result.append({'term_number': term.term_number, 'term_title': term.title, 'date': jalali(at),
+                       'label': heads.get(reason, 'فرد از ترم انصراف داده است'), 'detail': detail})
+
+    for w in TermWithdrawal.objects.filter(student_id=student_id).select_related('term'):
+        add(w.term, w.reason, w.created_at, w.reason_text)
+    # استردادهای قدیمی‌تر هم دیده شوند (مگر اینکه در همان ترم دوباره ثبت‌نام شده باشد)
+    for r in EnrollmentRefund.objects.filter(student_id=student_id, class_slot__isnull=False).select_related(
+            'class_slot__term').order_by('-created_at'):
+        term = r.class_slot.term
+        if term.pk not in seen and not ClassSlotEnrollment.objects.filter(student_id=student_id, class_slot__term=term).exists():
+            add(term, 'refund', r.created_at, f'{r.amount:,} تومان')
+    return result
+
+
 class StudentStatusCheckView(APIView):
     """
     GET ?q= : «وضعیت دانش‌آموز» — با نام، نام‌خانوادگی، کد ملی یا شماره همراه جستجو می‌کند و برای هر فرد
@@ -1264,9 +1286,13 @@ class StudentStatusCheckView(APIView):
                 for _t in _LastLT.objects.filter(student_id__in=student_ids, status=_LastLT.Status.COMPLETED).order_by('updated_at', 'id'):
                     if _t.level:
                         _tst[_t.student_id] = (_t.updated_at, _t.level)
+                from leads.models import StudentLevelChange
+                _manual = {}
+                for _c in StudentLevelChange.objects.filter(student_id__in=student_ids).order_by('changed_at', 'id'):
+                    _manual[_c.student_id] = (_c.changed_at, _c.level)
                 for _sid in student_ids:
-                    _a, _b = _enr.get(_sid), _tst.get(_sid)
-                    _pick = _a if (_a and (not _b or _a[0] >= _b[0])) else _b
+                    _events = [x for x in (_enr.get(_sid), _tst.get(_sid), _manual.get(_sid)) if x]
+                    _pick = max(_events, key=lambda x: x[0]) if _events else None
                     if _pick:
                         last_level_by_student[_sid] = _pick[1]
         except Exception:
@@ -1292,15 +1318,60 @@ class StudentStatusCheckView(APIView):
                     .exclude(is_carryover=True, carryover_confirmed=False)
                     .select_related('class_slot__term').order_by('class_slot__term__start_date', 'created_at', 'id'))
             for row in rows:  # آخرین ردیف هر دانش‌آموز می‌ماند
-                term = row.class_slot.term
+                registration_term = row.class_slot.term
+                earlier = last_registration.get(row.student_id)
+                previous_level = ''
+                if earlier:
+                    same_term = registration_term and earlier.get('term_id') == registration_term.id
+                    previous_level = earlier.get('previous_level', '') if same_term else earlier.get('level', '')
                 when = timezone.localtime(row.carryover_confirmed_at or row.created_at)
                 last_registration[row.student_id] = {
-                    'term_title': term.title if term else '',
+                    'term_title': registration_term.title if registration_term else '',
+                    'term_id': registration_term.id if registration_term else None,
+                    'level': row.class_slot.assigned_level or '',
+                    'previous_level': previous_level,
                     'date_jalali': jdatetime.date.fromgregorian(date=when.date()).strftime('%Y/%m/%d'),
                 }
+            # ترم‌هایی که بعد از آخرین ثبت‌نام تا ترم جاری بدون ثبت‌نام قطعی گذشته‌اند.
+            # سطح مورد انتظار با همان توالی رسمی تعریف‌شده برای انتقال/ادامهٔ سطح محاسبه می‌شود.
+            if term and last_registration:
+                from class_management.views import _next_level_for_carryover
+                all_terms = list(Term.objects.filter(start_date__isnull=False).order_by('start_date', 'id'))
+                term_by_id = {item.id: item for item in all_terms}
+                for registration in last_registration.values():
+                    registered_term = term_by_id.get(registration.get('term_id'))
+                    if not registered_term or registered_term.start_date >= term.start_date:
+                        continue
+                    missing_terms = [
+                        item for item in all_terms
+                        if registered_term.start_date < item.start_date < term.start_date
+                    ]
+                    # ترم جاری غیبت حساب نمی‌شود؛ سطح مورد انتظار یک پله به‌ازای هر غیبت به‌اضافهٔ ترم جاری است
+                    expected_level = registration.get('level') or ''
+                    expected_level_note = ''
+                    for _ in range(len(missing_terms) + 1):
+                        expected_level, expected_level_note = _next_level_for_carryover(expected_level)
+                        if not expected_level:
+                            break
+                    registration['missing_terms'] = len(missing_terms)
+                    registration['missing_term_titles'] = [item.title for item in missing_terms]
+                    registration['expected_level'] = expected_level
+                    registration['expected_level_note'] = expected_level_note
         except Exception:
             import logging
             logging.getLogger(__name__).exception('last registration lookup failed')
+
+        try:
+            self._add_absence_classes(people, last_registration, term)
+        except Exception:  # خطای این بخش نباید جست‌وجو را خراب کند
+            import logging
+            logging.getLogger(__name__).exception('absence class lookup failed')
+
+        try:
+            self._add_new_books(last_registration, term)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception('new book lookup failed')
 
         results = []
         reason_data = load_reason_data() if people else None
@@ -1317,6 +1388,7 @@ class StudentStatusCheckView(APIView):
                 'missed_exam_top15': missed_exam_top15_by_student.get(student_id) if is_student else None,
                 'weak_student': weak_by_student.get(student_id) if is_student else None,
                 'last_registration': last_registration.get(student_id) if is_student else None,
+                'withdrawals': _withdrawal_history(student_id) if is_student else [],
                 'has_ever_enrolled': student_id in ever_enrolled_student_ids if is_student else False,
                 'can_register_unregistered': can_register,
                 'unregistered_records': [
@@ -1348,6 +1420,133 @@ class StudentStatusCheckView(APIView):
             })
         results.sort(key=lambda r: (r['approved'], r['name']))
         return Response({'query': raw, 'results': results})
+
+
+    def _add_new_books(self, last_registration, term):
+        """کتاب‌هایی که با سطح بعدی (یا سطحی که الان باید باشد) نسبت به آخرین سطح ثبت‌نام عوض می‌شوند."""
+        from class_management.views import _next_level_for_carryover
+        from library.forecast import books_by_level, is_story, normalize_level
+        from library.models import Book
+        from library.story_books import apply_teen_stories
+
+        if not last_registration:
+            return
+        books = {normalize_level(level): list(titles) for level, titles in books_by_level().items()}
+        catalog_books = list(Book.objects.all())
+        stock_by_title = {book.title: book.current_stock for book in catalog_books}
+
+        # داستان‌های نوجوان از جدول library/story_books.py و موجودی از کتاب هم‌نامِ کتابخانه؛
+        # هیچ رکورد یا تنظیمی در کتابخانه تغییر نمی‌کند.
+        stock_by_title.update(apply_teen_stories(books, catalog_books, is_story))
+
+        def changed(old, new, when):
+            key_old, key_new = normalize_level(old), normalize_level(new)
+            if not key_old or not key_new or key_old == key_new:
+                return None
+            titles = [t for t in books.get(key_new, []) if t not in books.get(key_old, [])]
+            return {
+                'level': new,
+                'books': titles,
+                'book_stocks': {title: stock_by_title.get(title) for title in titles},
+                'when': when,
+            } if titles else None
+
+        for registration in last_registration.values():
+            level = registration.get('level') or ''
+            missing = registration.get('missing_terms')
+            following = _next_level_for_carryover(level)[0] if level else ''
+            found = []
+            if missing is None:  # آخرین ثبت‌نام در ترم جاری است
+                if term and registration.get('term_id') == term.id:
+                    found.append(changed(registration.get('previous_level'), level, 'همین ترم'))
+                found.append(changed(level, following, 'ترم بعد'))
+            elif not missing:
+                recorded = registration.get('recorded_level') or ''
+                found.append(changed(level, recorded or following, 'سطح جدید' if recorded else 'این ترم'))
+            else:
+                # بعد از غیبت، هم کتابِ یک سطح بعد از آخرین سطح خوانده‌شده را نشان بده،
+                # هم کتابِ سطحی که دانش‌آموز اکنون باید در آن باشد (یا سطح تعیین‌شدهٔ جدید).
+                found.append(changed(level, following, 'یک سطح بالاتر'))
+                current_level = registration.get('recorded_level') or registration.get('expected_level') or ''
+                if normalize_level(current_level) != normalize_level(following):
+                    when = 'سطح جدید ثبت‌شده' if registration.get('recorded_level') else 'سطحی که الان باید باشد'
+                    found.append(changed(level, current_level, when))
+            registration['new_books'] = [item for item in found if item]
+
+    def _add_absence_classes(self, people, last_registration, term):
+        """برای غایبان: الزام تعیین سطح (دو ترم یا بیشتر) و کلاس‌های همین ترم برای سطح آخر و سطح فعلی."""
+        from django.db.models import Q
+        from class_management.models import ClassSlot, ClassSlotEnrollment, Term
+        from class_management.views import _next_level_for_carryover, _normalize_level
+        from leads.models import StudentLevelChange
+        from leads.views import _gender_from_enrolled_slot, _slot_gender_ok
+        from level_tests.models import LevelTest
+
+        if not term:
+            return
+        slots = None
+        for entry in people.values():
+            person = entry['person']
+            if getattr(person, 'role', None) != 'student':
+                continue
+            registration = last_registration.get(person.id)
+            if not registration or registration.get('missing_terms') is None:
+                continue
+            registered_term = Term.objects.filter(pk=registration.get('term_id')).first()
+            if not registered_term:
+                continue
+            # تعیین سطح/تغییر سطحی که بعد از آخرین ترمِ خوانده‌شده ثبت شده باشد
+            since = registered_term.end_date or registered_term.start_date
+            identity = Q(student_id=person.id)
+            code = str(getattr(person, 'national_code', '') or '').strip()
+            if code:
+                identity |= Q(national_code=code)
+            tests = []
+            for test in LevelTest.objects.filter(identity, status=LevelTest.Status.COMPLETED).exclude(level=''):
+                when = test.test_date or test.updated_at
+                if timezone.localtime(when).date() > since:
+                    tests.append((when, test.level))
+            changes = [(c.changed_at, c.level) for c in StudentLevelChange.objects.filter(student_id=person.id)
+                       if timezone.localtime(c.changed_at).date() > since]
+            events = tests + changes
+            recorded = max(events, key=lambda x: x[0])[1] if events else ''
+            registration['placement_taken'] = bool(tests)
+            registration['placement_required'] = registration['missing_terms'] >= 2 and not tests
+            registration['recorded_level'] = recorded
+            if not registration['missing_terms']:  # ترم قبل ثبت‌نام داشته: فقط سطح ترم جاری
+                continue
+
+            if recorded:
+                wanted = [(f'کلاس‌های سطح جدید ({recorded})', recorded)]
+            else:
+                last_level = registration.get('level') or ''
+                expected = registration.get('expected_level') or ''
+                # آخرین سطح را خوانده است؛ پیشنهاد از یک سطح بالاتر شروع می‌شود (سطح پایانی «بالاتر» ندارد)
+                passed = _normalize_level(last_level)
+                following = _next_level_for_carryover(last_level)[0] if last_level else ''
+                following = '' if _normalize_level(following) == passed else following
+                expected = '' if _normalize_level(expected) == passed else expected
+                wanted = [(f'کلاس‌های یک سطح بالاتر از آخرین سطح ({following or "—"})', following)]
+                if _normalize_level(expected) != _normalize_level(following):
+                    wanted.append((f'کلاس‌های سطحی که الان باید باشد ({expected or "—"})', expected))
+
+            if slots is None:
+                slots = list(ClassSlot.objects.filter(term=term).order_by('number', 'day_type', 'time_slot'))
+            gender = getattr(person, 'gender', '')
+            if not gender:
+                row = ClassSlotEnrollment.objects.filter(student_id=person.id).select_related('class_slot').order_by('-created_at').first()
+                gender = _gender_from_enrolled_slot(row.class_slot) if row else ''
+            registration['class_groups'] = [{
+                'title': title,
+                'classes': [{
+                    'id': slot.id, 'number': slot.number, 'level': slot.assigned_level or '', 'day': slot.day_type_display,
+                    'time': slot.time_slot or '', 'teacher': slot.teacher_name or '', 'gender': slot.get_gender_display(),
+                    'seats_left': slot.real_seats_left,
+                } for slot in slots
+                    if level and _normalize_level(slot.assigned_level) == _normalize_level(level) and _slot_gender_ok(slot, gender)],
+            } for title, level in wanted]
+            # هیچ کلاس مناسبی برای هیچ‌کدام از دو سطح نیست → باید تعیین سطح شود (حتی با یک ترم غیبت)
+            registration['no_suitable_class'] = not recorded and not any(g['classes'] for g in registration['class_groups'])
 
 
 class StudentDeleteCheckView(APIView):

@@ -84,7 +84,22 @@ def matches_for_lead(lead, pool):
 
 
 def matches_for_pending_leads(today=None):
-    """{lead_id: [slot_brief,…]} فقط برای افراد دارای کلاس مناسب."""
+    """{lead_id: [slot_brief,…]} فقط برای افراد دارای کلاس مناسب.
+
+    محاسبه سنگین است و در هر بار باز شدن صفحهٔ پیگیری برای هر کارمند تکرار می‌شد؛ ۲۰ ثانیه نگه داشته می‌شود.
+    """
+    if today is not None:
+        return _matches_for_pending_leads(today)
+    from django.core.cache import cache
+    key = f'leadmatch:pending:{timezone.localdate().isoformat()}'
+    result = cache.get(key)
+    if result is None:
+        result = _matches_for_pending_leads(None)
+        cache.set(key, result, 20)
+    return result
+
+
+def _matches_for_pending_leads(today):
     from .models import NewLead
     pool = build_slot_pool(today)
     if not pool:
@@ -136,3 +151,8 @@ def sync_class_match_task(today=None):
         title=title[:180], body=body, link_label='لیست انتظار ورودی‌های جدید', link_url='/new-leads',
         start_date=today, end_date=today, is_active=True, is_starred=True, show_body_with_title=True, source_key=key,
     )
+
+
+def only_matching_enabled():
+    from .models import WaitingListFollowupSetting
+    return WaitingListFollowupSetting.objects.filter(pk=1, only_matching=True).exists()

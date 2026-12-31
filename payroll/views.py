@@ -7,7 +7,8 @@ from django.contrib.auth import get_user_model
 from django.db.models import Q
 import jdatetime
 
-from .models import EmployeeProfile, SalaryProfile, MonthlyPayroll, LeaveBalance, LeaveRequest, AttendanceLog, OfficialHoliday, HolidayWorkAssignment, OfficeQrToken
+from .models import EmployeeProfile, SalaryProfile, MonthlyPayroll, LeaveBalance, LeaveRequest, AttendanceLog, OfficialHoliday, HolidayWorkAssignment, OfficeQrToken, YearEndSettlement
+from .year_end import calculate, schedule, KIND_LABELS
 from .serializers import (
     EmployeeProfileSerializer, SalaryProfileSerializer, MonthlyPayrollSerializer,
     LeaveBalanceSerializer, LeaveRequestSerializer, AttendanceLogSerializer, OfficialHolidaySerializer, HolidayWorkAssignmentSerializer,
@@ -890,10 +891,13 @@ class FollowupTodayQuotaView(APIView):
         today = timezone.localdate()
         term = Term.objects.filter(pk=term_id).first() if term_id.isdigit() else get_current_term(today)
         users = perf_engine.staff_users()
-        if request.user.role == 'employee':
+        if request.user.role == 'employee' or request.query_params.get('mine'):
             users = users.filter(pk=request.user.pk)
         elif str(request.query_params.get('employee_id') or '').isdigit():
             users = users.filter(pk=request.query_params['employee_id'])
+        if term:  # ثبت‌نام‌های تازه پیش از محاسبهٔ سهمیه اعمال می‌شوند
+            from leads.views import _refresh_registrations
+            _refresh_registrations(term.pk)
         items = quota.today_quota(users, term, EmployeePerformanceSettings.current(), today) if term else {}
         return Response({'date_jalali': quota.jalali(today), 'items': items})
 
@@ -937,3 +941,66 @@ class EmployeePerformanceApplyPayslipView(APIView):
                 payroll.performance_record = None
                 payroll.save(update_fields=['bonus_amount', 'performance_record', 'updated_at'])
         return Response(EmployeePerformanceRecordSerializer(record).data)
+
+
+class YearEndSettlementView(APIView):
+    """GET: محاسبه و تنظیمات (مدیر: هر کارمند؛ کارمند: خودش). POST: ذخیره و تأیید (فقط مدیر)."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        try:
+            year = int(request.query_params.get('year'))
+            user_id = int(request.query_params.get('user') or request.user.pk)
+        except (TypeError, ValueError):
+            return Response({'error': 'ورودی نامعتبر است'}, status=400)
+        if not is_admin(request.user):
+            user_id = request.user.pk
+        user = User.objects.filter(pk=user_id).first()
+        if not user:
+            return Response({'error': 'کارمند پیدا نشد'}, status=404)
+        data = calculate(user, year)
+        data['settlements'] = {s.kind: {
+            'installments': s.installments, 'start_year': s.start_year, 'start_month': s.start_month,
+            'deduct_prepaid': s.deduct_prepaid, 'approved': s.approved, 'amount': s.amount,
+        } for s in YearEndSettlement.objects.filter(user=user, jalali_year=year)}
+        return Response(data)
+
+    def post(self, request):
+        if not is_admin(request.user):
+            return Response({'error': 'تأیید فقط با مدیر است'}, status=403)
+        d = request.data
+        try:
+            year, count = int(d['year']), int(d['installments'])
+            start_year, start_month = int(d['start_year']), int(d['start_month'])
+            user = User.objects.get(pk=int(d['user']))
+            kind = d['kind']
+        except (KeyError, TypeError, ValueError, User.DoesNotExist):
+            return Response({'error': 'ورودی نامعتبر است'}, status=400)
+        if kind not in KIND_LABELS or not (1 <= count <= 12 and 1 <= start_month <= 12 and 1300 < start_year < 1600):
+            return Response({'error': 'تعداد قسط یا ماه شروع نامعتبر است'}, status=400)
+        approved, deduct = bool(d.get('approved')), bool(d.get('deduct_prepaid', True))
+        amount = 0
+        if approved:
+            data = calculate(user, year)
+            if 'error' in data:
+                return Response({'error': data['error']}, status=400)
+            amount = data[kind]
+            if kind == 'severance' and deduct:
+                amount = max(0, amount - data['severance_prepaid'])
+        old = YearEndSettlement.objects.filter(user=user, jalali_year=year, kind=kind).first()
+        # فیشی که کارمند تأیید کرده نباید تغییر کند
+        touched = []
+        if old and old.approved:
+            touched += schedule(old.amount, old.installments, old.start_year, old.start_month)
+        if approved:
+            touched += schedule(amount, count, start_year, start_month)
+        for item in touched:
+            if MonthlyPayroll.objects.filter(user=user, jalali_year=item['year'], jalali_month=item['month'], acknowledged_at__isnull=False).exists():
+                return Response({'error': f'فیش {item["year"]}/{item["month"]} را کارمند تأیید کرده و قابل تغییر نیست؛ ماه شروع دیگری انتخاب کنید.'}, status=400)
+        YearEndSettlement.objects.update_or_create(user=user, jalali_year=year, kind=kind, defaults={
+            'installments': count, 'start_year': start_year, 'start_month': start_month, 'deduct_prepaid': deduct,
+            'approved': approved, 'amount': amount,
+            'approved_by': request.user if approved else None, 'approved_at': timezone.now() if approved else None,
+        })
+        return Response({'ok': True, 'amount': amount})
+

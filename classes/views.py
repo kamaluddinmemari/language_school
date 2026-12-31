@@ -10,7 +10,7 @@ from django.db import transaction
 from django.db.models import Case, IntegerField, Q, Value, When
 from accounts.models import ClassRequest, User
 from notifications.utils import send_notification
-from classes.models import ClassSession, ensure_sessions
+from classes.models import ClassSession, PrintedClassRequest, ensure_sessions
 from .serializers import (
     ClassRequestAdminSerializer,
     ClassRequestAdminCreateSerializer,
@@ -76,6 +76,41 @@ class MarkClassRequestsSeenView(APIView):
         ids = request.data.get('ids') or []
         ClassRequest.objects.filter(id__in=ids).update(seen_by_admin=True)
         return Response({'message': 'علامت‌گذاری شد'})
+
+
+class PrintedClassRequestsView(APIView):
+    """GET: شناسهٔ درخواست‌های چاپ‌شده. POST {ids}: ثبت چاپِ تأییدشده."""
+    permission_classes = [IsAuthenticated]
+    ROLES = ('admin', 'evaluator', 'office', 'employee')
+
+    def get(self, request):
+        if request.user.role not in self.ROLES:
+            raise PermissionDenied('دسترسی ندارید')
+        records = PrintedClassRequest.objects
+        latest = records.order_by('-printed_at').values_list('printed_at', flat=True).first()
+        # ردیف‌های یک تأیید چاپ با هم ثبت می‌شوند (فاصلهٔ چند میلی‌ثانیه)
+        last = records.filter(printed_at__gte=latest - timedelta(seconds=5)) if latest else records.none()
+        return Response({
+            'ids': list(records.values_list('class_request_id', flat=True)),
+            'last_ids': list(last.values_list('class_request_id', flat=True)),
+        })
+
+    def post(self, request):
+        if request.user.role not in self.ROLES:
+            raise PermissionDenied('دسترسی ندارید')
+        try:
+            ids = [int(value) for value in request.data.get('ids', [])]
+        except (TypeError, ValueError):
+            return Response({'error': 'شناسه‌ها نامعتبرند'}, status=status.HTTP_400_BAD_REQUEST)
+        existing = ClassRequest.objects.filter(pk__in=ids).values_list('pk', flat=True)
+        ids = list(existing)
+        with transaction.atomic():  # چاپ دوباره هم «آخرین چاپ» حساب می‌شود
+            PrintedClassRequest.objects.filter(class_request_id__in=ids).delete()
+            PrintedClassRequest.objects.bulk_create(
+                [PrintedClassRequest(class_request_id=pk, printed_by=request.user) for pk in ids],
+                ignore_conflicts=True,
+            )
+        return Response({'ok': True})
 
 
 class ClassRequestListCreateView(generics.ListCreateAPIView):

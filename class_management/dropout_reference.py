@@ -98,6 +98,8 @@ def reference_rows(saved, term=None):
             status_by_code[code] = label
             status_rank[code] = rank
             code_to_student[code] = student_id
+    from .withdrawals import hidden_codes
+    hidden = hidden_codes(target_term_id)
     result = []
     for identity, row in merged.items():
         code = identity[3:]
@@ -106,7 +108,7 @@ def reference_rows(saved, term=None):
         if code in code_to_student:
             row['student_id'] = code_to_student[code]
         row.update({
-            'key': code, 'national_code': code, 'reg_status': state,
+            'key': code, 'national_code': code, 'reg_status': state, 'withdrawn_hidden': code in hidden,
             'is_confirmed': state == 'ثبت‌نام قطعی شد', 'has_enrollment': bool(state),
             'payment_verified': state == 'ثبت‌نام قطعی شد',
             'is_carryover': state == 'منتظر ثبت‌نام', 'carryover_confirmed': False,

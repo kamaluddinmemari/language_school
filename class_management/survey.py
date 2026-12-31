@@ -736,6 +736,9 @@ class SurveyResponseView(APIView):
                 response.completed_at = timezone.now()
             response.updated_by = request.user
             response.save()
+        if no_answer_call:
+            from leads.no_answer import record
+            record('class-survey', response.pk, request.user)
         return Response({'ok': True, **_response_payload(response, now=timezone.now(), include_session_dates=True)})
 
 

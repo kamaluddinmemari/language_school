@@ -52,3 +52,13 @@ def ensure_sessions(class_request):
     if to_create:
         ClassSession.objects.bulk_create(to_create)
     return class_request.sessions.order_by('session_number')
+
+
+class PrintedClassRequest(models.Model):
+    """درخواست کلاسی که چاپ آن تأیید شده — مبنای دکمهٔ «چاپ آخرین تغییرات».
+
+    جدول جداست تا ثبت چاپ، خودِ درخواست (قیمت و تاریخ ویرایش) را تغییر ندهد.
+    """
+    class_request = models.OneToOneField(ClassRequest, on_delete=models.CASCADE, related_name='print_record')
+    printed_at = models.DateTimeField(auto_now_add=True)
+    printed_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')

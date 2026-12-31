@@ -491,8 +491,8 @@ class BookOrderNeedsView(APIView):
 
         def covered_keys(book, count_keys):
             """سطوحی که کتاب پوشش می‌دهد (فقط برای نمایش)."""
-            if book.category == Book.Category.STORY:
-                return list(count_keys)
+            if fc.is_story(book):
+                return sorted({k for k in fc.own_levels_for_book(book) if k in position}, key=position.get)
             is_oxford = 'oxford' in str(book.title).lower()
             covered = []
             for key in count_keys:
@@ -570,6 +570,111 @@ class BookOrderNeedsView(APIView):
         })
 
 
+def _sales_anchor(term):
+    """روز شروع فروشِ یک ترم: شروع پیش‌ثبت‌نام (اگر تعریف نشده، شروع ترم)."""
+    return term.pre_registration_start or term.start_date
+
+
+def _book_targets(books, basis, term):
+    """{book_id: تعداد افراد واجد شرایط خرید}؛ هر نفر برای هر کتاب یک‌بار.
+
+    ثبت‌نام‌شده‌های ترم قبل + منتظران ثبت‌نام همین ترم + تازه‌واردهای همین ترم،
+    منهای «نمی‌آید»ها و استردادی‌هایی که در این ترم ثبت‌نام نکرده‌اند.
+    """
+    from accounts.models import User
+    from class_management.models import ClassSlotEnrollment, DropoutExtractFollowUp, TermWithdrawal
+    from leads.models import UnregisteredStudent
+
+    def person(code, phone, name, fallback):
+        code = fc.normalize_level(code)
+        if code:
+            return ('code', code)
+        name = ' '.join(str(name or '').split())
+        return ('phone', str(phone).strip(), name) if phone and name else fallback
+
+    def registered(of_term):
+        if not of_term:
+            return {}
+        return fc.build_context(term=of_term, mode='registered', all_day_types=True)['index']
+
+    before, now = registered(basis), registered(term)
+    now_ids = set().union(*now.values()) if now else set()
+    before_ids = set().union(*before.values()) if before else set()
+    terms = [t for t in (basis, term) if t]
+    withdrawn_ids = set(TermWithdrawal.objects.filter(term__in=terms).values_list('student_id', flat=True))
+    known = {pk: person(code, phone, f'{first} {last}', ('id', pk)) for pk, code, phone, first, last in
+             User.objects.filter(pk__in=before_ids | now_ids | withdrawn_ids)
+             .values_list('pk', 'national_code', 'phone', 'first_name', 'last_name')}
+
+    def who(pk):
+        return known.get(pk, ('id', pk))
+
+    waiting, gone = {}, {who(pk) for pk in withdrawn_ids}
+    if term:
+        rows = UnregisteredStudent.objects.filter(term=term).values_list(
+            'pk', 'class_level', 'national_code', 'phone', 'first_name', 'last_name', 'not_coming')
+        for pk, level, code, phone, first, last, not_coming in rows:
+            identity = person(code, phone, f'{first} {last}', ('row', pk))
+            if not_coming:
+                gone.add(identity)
+            elif fc.normalize_level(level):
+                waiting.setdefault(fc.normalize_level(level), set()).add(identity)
+    for code in DropoutExtractFollowUp.objects.filter(term__in=terms, not_coming=True).values_list('national_code', flat=True):
+        gone.add(person(code, '', '', ('dropout', code)))
+    gone -= {who(pk) for pk in now_ids}  # هر کس این ترم ثبت‌نام کرده، آمده است
+
+    # تازه‌وارد: قبل از این ترم هیچ ثبت‌نام قطعی نداشته است
+    returning = set()
+    if term:
+        returning = set(ClassSlotEnrollment.objects.filter(
+            student_id__in=now_ids, payment_verified=True, class_slot__term__start_date__lt=term.start_date,
+        ).exclude(is_carryover=True, carryover_confirmed=False).values_list('student_id', flat=True))
+    by_level = fc.books_by_level()
+
+    targets = {}
+    for book in books:
+        people = set()
+        for key in fc.levels_for_book(book):
+            people |= {who(pk) for pk in before.get(key, ())}
+            people |= waiting.get(key, set())
+        for level, ids in now.items():
+            if book.title in by_level.get(level, ()):
+                people |= {who(pk) for pk in ids - returning}
+        targets[book.id] = len(people - gone)
+    return targets
+
+
+def _purchase_history(books, terms, at):
+    """خرید سه ترم قبل از ترم فعلی: ({book_id: [خریده‌اند، باید می‌خریدند]}, تعداد ترم‌های دارای فروش)."""
+    import datetime
+    history, used = {}, 0
+    for i in range(max(1, at - 3), at):  # هر ترم به ترم قبلِ خودش هم نیاز دارد
+        start, end = _sales_anchor(terms[i]), _sales_anchor(terms[i + 1]) - datetime.timedelta(days=1)
+        sold = {}
+        for sale in BookSale.objects.filter(sold_at__date__gte=start, sold_at__date__lte=end):
+            sold[sale.book_id] = sold.get(sale.book_id, 0) + sale.quantity
+        if not sold:  # ترمی که هنوز فروش در سامانه ثبت نمی‌شد میانگین را پایین نمی‌آورد
+            continue
+        used += 1
+        for book_id, target in _book_targets(books, terms[i - 1], terms[i]).items():
+            if target:
+                pair = history.setdefault(book_id, [0, 0])
+                pair[0] += sold.get(book_id, 0)
+                pair[1] += target
+    return history, used
+
+
+def _average_percent(ids, history):
+    bought = sum(history[i][0] for i in ids if i in history)
+    target = sum(history[i][1] for i in ids if i in history)
+    return round(bought * 100 / target) if target else None
+
+
+def _sales_term(terms, day):
+    started = [t for t in terms if _sales_anchor(t) <= day]
+    return started[-1] if started else (terms[0] if terms else None)
+
+
 class LibrarySalesReportView(APIView):
     """GET: گزارش فروش کتاب (روزانه یا ترمی) به تفکیک عنوان کتاب یا سطح.
 
@@ -596,10 +701,14 @@ class LibrarySalesReportView(APIView):
             terms = fc.ordered_terms()
             wanted = request.query_params.get('term')
             term = next((t for t in terms if str(t.id) == str(wanted)), None) if wanted else None
-            term = term or fc.current_started_term(terms)
+            term = term or _sales_term(terms, today)
             if not term:
                 return Response({'error': 'ترمی تعریف نشده است'}, status=status.HTTP_400_BAD_REQUEST)
-            date_from, date_to = term.start_date, term.end_date
+            # فروشِ هر ترم: از شروع پیش‌ثبت‌نام همان ترم تا روز قبل از پیش‌ثبت‌نام ترم بعد
+            date_from = _sales_anchor(term)
+            later = terms[[t.id for t in terms].index(term.id) + 1:]
+            date_to = max(date_from, _sales_anchor(later[0]) - datetime.timedelta(days=1)) if later else max(term.end_date, today)
+            date_to = min(date_to, max(today, date_from))
             term_info = {'id': term.id, 'title': term.title}
         else:
             def parse(value):
@@ -618,12 +727,19 @@ class LibrarySalesReportView(APIView):
         ).select_related('book')
         # «افرادی که باید می‌خریدند» = تعداد ملاک خرید هر کتاب (پیش‌بینی/ثبت‌نام ترم ملاک × درصد خرید)؛
         # «خریده‌اند» = فروش همان کتاب از ابتدای ترم تا پایان بازه؛ «هنوز نخریده‌اند» = اختلاف (حداقل صفر)
-        forecast_ctx = fc.build_context(request.query_params.get('forecast_term'))
-        ser_ctx = {'request': request, 'forecast': forecast_ctx}
         all_books = list(Book.objects.all())
-        target_of = {b.id: int(BookSerializer(b, context=ser_ctx).data.get('purchase_students') or 0) for b in all_books}
-        base_term = term_info and next((t for t in fc.ordered_terms() if t.id == term_info['id']), None) or fc.current_started_term(fc.ordered_terms())
-        bought_from = base_term.start_date if base_term and base_term.start_date <= date_to else date_from
+        terms = fc.ordered_terms()
+        sales_term = next((t for t in terms if term_info and t.id == term_info['id']), None) or _sales_term(terms, date_to)
+        at = next((i for i, t in enumerate(terms) if sales_term and t.id == sales_term.id), 0)
+        basis = terms[at - 1] if at > 0 else None  # کتاب‌ها بر اساس ثبت‌نام‌های ترم قبل سفارش داده می‌شوند
+        target_of = _book_targets(all_books, basis, sales_term)
+        bought_from = _sales_anchor(sales_term) if sales_term and _sales_anchor(sales_term) <= date_to else date_from
+        history, history_terms = _purchase_history(all_books, terms, at)
+        # «تعداد سفارش» همان عدد «سفارش: … جلد» در محاسبهٔ کتاب‌های مورد نیاز است (زبان‌آموزان × درصد ملاک کتاب)
+        order_of = {}
+        for need in BookOrderNeedsView().get(request).data['rows']:
+            order_of[need['book_id']] = order_of.get(need['book_id'], 0) + need['purchase_students_gross']
+        every_book = set()
         bought_of = {}
         for sale in BookSale.objects.filter(sold_at__date__gte=bought_from, sold_at__date__lte=date_to):
             bought_of[sale.book_id] = bought_of.get(sale.book_id, 0) + sale.quantity
@@ -680,7 +796,7 @@ class LibrarySalesReportView(APIView):
 
         # کتاب/سطح‌هایی که در این بازه فروشی نداشته‌اند ولی خریدار باید داشته باشند هم با فروش صفر می‌آیند
         for book in all_books:
-            if not target_of.get(book.id):
+            if not target_of.get(book.id) and not order_of.get(book.id):
                 continue
             if group_by == 'level':
                 levels = fc.levels_for_book(book)
@@ -691,7 +807,7 @@ class LibrarySalesReportView(APIView):
             row['books'].add(book.title)
             row['book_ids'].add(book.id)
         rows = []
-        total['target'] = total['bought'] = total['remaining'] = total['stock_remaining'] = 0
+        total['target'] = total['bought'] = total['remaining'] = total['stock_remaining'] = total['order_quantity'] = 0
         for row in sorted(groups.values(), key=lambda r: (-r['quantity'], r['label'])):
             row['books'] = sorted(row['books'])
             ids = row.pop('book_ids')
@@ -699,11 +815,16 @@ class LibrarySalesReportView(APIView):
             row['target'] = sum(target_of.get(i, 0) for i in ids)
             row['bought'] = sum(bought_of.get(i, 0) for i in ids)
             row['remaining'] = max(0, row['target'] - row['bought'])
+            row['avg3_percent'] = _average_percent(ids, history)
+            row['order_quantity'] = sum(order_of.get(i, 0) for i in ids)
+            total['order_quantity'] += row['order_quantity']
+            every_book |= ids
             total['stock_remaining'] += row['stock_remaining']
             total['target'] += row['target']
             total['bought'] += row['bought']
             total['remaining'] += row['remaining']
             rows.append(row)
+        total['avg3_percent'] = _average_percent(every_book, history)
         day_rows = []
         for d in sorted(days.values(), key=lambda r: r['date']):
             try:
@@ -723,4 +844,6 @@ class LibrarySalesReportView(APIView):
             'date_from': date_from.isoformat(), 'date_to': date_to.isoformat(),
             'date_from_jalali': jalali(date_from), 'date_to_jalali': jalali(date_to),
             'rows': rows, 'days': day_rows, 'total': total,
+            'history_terms': history_terms,
+            'basis_term': basis.title if basis else '', 'bought_from_jalali': jalali(bought_from),
         })

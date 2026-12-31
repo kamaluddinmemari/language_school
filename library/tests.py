@@ -1,9 +1,26 @@
+from types import SimpleNamespace
+from unittest.mock import patch
+
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 from rest_framework.test import APIRequestFactory, force_authenticate
 
+from .forecast import default_levels_for_title, is_story, levels_for_book
 from .models import Book, BookSale, BookStockAddition
 from .views import BookDetailView, LibrarySalesReportView
+
+
+class TeamStoryBookLevelInferenceTests(SimpleTestCase):
+    def test_team_story_title_maps_to_matching_teen_level(self):
+        self.assertEqual(default_levels_for_title('Story Team 5'), ['teen5'])
+        self.assertEqual(default_levels_for_title('Team 12'), ['teen12'])
+        self.assertEqual(default_levels_for_title('کتاب داستان تیم ۱۲'), ['teen12'])
+        self.assertTrue(is_story(SimpleNamespace(category='other', title='کتاب داستان تیم ۵')))
+
+    @patch('library.forecast.previous_level', side_effect=lambda level: 'teen4' if level == 'teen5' else level)
+    def test_story_book_maps_to_the_preceding_level(self, _previous_level):
+        book = SimpleNamespace(category='story', forecast_levels='', title='Story Team 5')
+        self.assertEqual(levels_for_book(book), ['teen4'])
 
 
 class BookStockReconciliationTests(TestCase):

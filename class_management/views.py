@@ -6,8 +6,9 @@ import random
 import re
 import math
 import unicodedata
+import uuid
 from datetime import datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from django.db import IntegrityError, models as django_models, transaction
 from django.db.models import Count, Exists, Max, OuterRef, Q
 from django.core.exceptions import ValidationError
@@ -1467,6 +1468,16 @@ class GraduatedStudentsView(APIView):
             row['sequence_warning'] = not has_valid_sequence
             row['sequence_warning_text'] = 'هشدار مهم: توالی سه‌ترمی سطح‌ها کامل یا به‌ترتیب نیست.' if row['sequence_warning'] else ''
         saved_records = list(GraduatedStudentInfo.objects.filter(term=term).select_related('student'))
+        # رکوردهای قدیمی نیز هنگام مشاهده با قاعدهٔ جدیدِ گردکردن سقفی همگام می‌شوند.
+        for saved_record in saved_records:
+            grades = [value for value in (
+                saved_record.previous_term_grade_1, saved_record.previous_term_grade_2, saved_record.previous_term_grade_3,
+            ) if value is not None]
+            if grades:
+                expected_average = (sum(grades) / len(grades)).to_integral_value(rounding=ROUND_CEILING)
+                if saved_record.average_grade != expected_average:
+                    saved_record.average_grade = expected_average
+                    saved_record.save(update_fields=['average_grade', 'updated_at'])
         saved_by_key = {item.record_key: item for item in saved_records if not item.excluded and not item.archive_id and not item.not_eligible_archived}
         # ردیف‌های حذف‌شده و ردیف‌های بایگانی‌شدهٔ سفیر دیگر در فهرست اصلی نمایش داده نمی‌شوند.
         excluded_keys = {item.record_key for item in saved_records if item.excluded or item.archive_id}
@@ -1660,7 +1671,9 @@ def _safir_archive_meta(archive, with_rows=False):
     # تعداد ردیف‌های snapshot منبع معتبرتری برای نمایش و خروجی است.
     row_count = len(rows) if rows else int(archive.row_count or 0)
     data = {
-        'id': archive.id, 'term_id': archive.term_id, 'term_title': archive.term_title or archive.term.title,
+        'id': archive.id, 'term_id': archive.term_id,
+        # عنوان همیشه از ترم واقعی خوانده می‌شود تا آرشیوهای قدیمی نیز شماره/سال درست داشته باشند.
+        'term_title': archive.term.title if archive.term_id else archive.term_title,
         'filename': archive.filename, 'row_count': row_count,
         'created_at': archive.created_at.isoformat(), 'created_by': creator_name or (creator.get_username() if creator else ''),
         'sent_to_center': archive.sent_to_center, 'sent_at': archive.sent_at.isoformat() if archive.sent_at else None,
@@ -3044,6 +3057,11 @@ class StudentEducationHistoryView(APIView):
         })
 
 
+def _jalali_stamp(value):
+    from leads.no_answer import jalali
+    return jalali(value)
+
+
 class StudentFinancialHistoryView(APIView):
     """
     GET: کل گردش مالی یک دانش‌آموز — ثبت‌نام‌ها، استردادها، و تراکنش‌های کیف پول،
@@ -3082,6 +3100,14 @@ class StudentFinancialHistoryView(APIView):
                 'datetime': w.created_at, 'datetime_jalali': w.created_at_jalali,
                 'amount': w.amount, 'direction': 'credit' if w.kind == WalletTransaction.Kind.CREDIT else 'debit',
                 'details': w.reason or (f"کلاس {w.class_slot.number}" if w.class_slot else ''),
+            })
+        from .models import TermWithdrawal
+        for t in TermWithdrawal.objects.filter(student=student).select_related('term'):
+            events.append({
+                'type': 'withdrawal', 'type_display': 'حذف از ثبت‌نام ترم',
+                'datetime': t.created_at, 'datetime_jalali': _jalali_stamp(t.created_at),
+                'amount': t.amount, 'direction': 'info',
+                'details': f"{t.term.title} — کلاس {t.class_number or '—'} — {t.reason_text}",
             })
         events.sort(key=lambda x: x['datetime'], reverse=True)
         for ev in events:
@@ -4178,7 +4204,8 @@ class LevelProgressionSkipReportView(APIView):
             operation_by_student = {}
             sequence_requests = ClassRequest.objects.filter(
                 Q(student_id__in=student_ids),
-                Q(sequence_warning=True) | Q(source_level_test__sequence_warning=True),
+                Q(sequence_warning=True) | Q(source_level_test__sequence_warning=True)
+                | Q(notes__contains='[sequence-skip-remedial]'),
                 class_type__in=[ClassRequest.ClassType.PRIVATE, ClassRequest.ClassType.MAKEUP],
             ).exclude(status__in=[ClassRequest.Status.CANCELLED, ClassRequest.Status.REJECTED]).select_related(
                 'student', 'source_level_test', 'teacher',
@@ -4394,10 +4421,10 @@ class LevelProgressionSkipReportView(APIView):
         })
 
     def post(self, request):
-        """ساخت یک کلاس جبرانی گروهی برای افراد انتخاب‌شده از گزارش پرش سطح."""
+        """ثبت کلاس خصوصی یا جبرانی (تک‌نفره یا چندنفره) در «درخواست کلاس‌ها» برای افراد انتخاب‌شده از گزارش پرش سطح."""
         if not can_edit_menu(request.user, 'class-management'):
             return Response({'error': 'دسترسی ویرایش ندارید'}, status=status.HTTP_403_FORBIDDEN)
-        from group_classes.models import GroupSession, GroupSessionParticipant, ensure_meetings
+        from accounts.models import ClassRequest
 
         try:
             term_id = int(request.data.get('current_term_id'))
@@ -4406,8 +4433,15 @@ class LevelProgressionSkipReportView(APIView):
         except (TypeError, ValueError):
             return Response({'error': 'ترم، افراد انتخاب‌شده و تعداد جلسه را به‌درستی وارد کنید'}, status=status.HTTP_400_BAD_REQUEST)
         level_code = str(request.data.get('level') or '').strip()
-        if len(student_ids) < 2:
-            return Response({'error': 'برای تشکیل کلاس جبرانی گروهی، دست‌کم دو نفر انتخاب کنید'}, status=status.HTTP_400_BAD_REQUEST)
+        session_duration = str(request.data.get('session_duration') or ClassRequest.SessionDuration.ONE_HALF)
+        if session_duration not in ClassRequest.SessionDuration.values:
+            return Response({'error': 'مدت هر جلسه نامعتبر است'}, status=status.HTTP_400_BAD_REQUEST)
+        class_type = str(request.data.get('class_type') or ClassRequest.ClassType.MAKEUP)
+        if class_type not in (ClassRequest.ClassType.PRIVATE, ClassRequest.ClassType.MAKEUP):
+            return Response({'error': 'نوع کلاس نامعتبر است'}, status=status.HTTP_400_BAD_REQUEST)
+        type_label = ClassRequest.ClassType(class_type).label
+        if not student_ids:
+            return Response({'error': 'دست‌کم یک نفر را انتخاب کنید'}, status=status.HTTP_400_BAD_REQUEST)
         if len(student_ids) > 80:
             return Response({'error': 'حداکثر ۸۰ نفر را می‌توان در یک کلاس گروهی انتخاب کرد'}, status=status.HTTP_400_BAD_REQUEST)
         if not 1 <= session_count <= 100:
@@ -4484,27 +4518,49 @@ class LevelProgressionSkipReportView(APIView):
         student_slots = [enrollment.class_slot for enrollment in current_enrollments]
         is_online = bool(student_slots) and all(slot.is_online for slot in student_slots)
         meeting_links = list(dict.fromkeys(slot.meeting_link for slot in student_slots if slot.meeting_link))
+        group_size = len(student_ids)
+        group_key = f'seq-{uuid.uuid4().hex[:32]}' if group_size > 1 else ''
+        def warning_details(student_id):
+            previous_slot = previous_by_student[student_id].class_slot
+            slots = [item.class_slot for item in current_by_student[student_id]]
+            return {
+                'previous_term': previous_slot.term.title,
+                'previous_level': previous_slot.assigned_level or '—',
+                'current_term': current_term.title,
+                'current_level': '، '.join(dict.fromkeys(slot.assigned_level or '—' for slot in slots)),
+                'skipped_levels': [chosen_level.code],
+                'skipped_levels_text': chosen_level.code,
+                'previous_class': str(previous_slot.number),
+                'current_classes': '، '.join(dict.fromkeys(str(slot.number) for slot in slots)),
+            }
+
         with transaction.atomic():
-            group_session = GroupSession.objects.create(
-                session_type=GroupSession.SessionType.MAKEUP,
-                title=f'جبرانی گروهی رعایت توالی سطح {chosen_level.code}',
-                is_online=is_online,
-                meeting_link=meeting_links[0] if is_online and len(meeting_links) == 1 else '',
+            active = list(ClassRequest.objects.filter(
+                student_id__in=student_ids,
+                class_type=class_type,
+                status__in=[ClassRequest.Status.PENDING, ClassRequest.Status.REFERRED, ClassRequest.Status.CONFIRMED],
+            ).select_related('student'))
+            if active:
+                names = '، '.join(dict.fromkeys(item.student.get_full_name().strip() or item.student.username for item in active))
+                return Response({'error': f'برای این افراد یک کلاس {type_label}ِ فعال (مختومه‌نشده) وجود دارد: {names}'}, status=status.HTTP_400_BAD_REQUEST)
+            created = [ClassRequest.objects.create(
+                student_id=student_id,
+                class_type=class_type,
+                sequence_warning=class_type == ClassRequest.ClassType.PRIVATE,
+                sequence_warning_details=warning_details(student_id) if class_type == ClassRequest.ClassType.PRIVATE else {},
                 language_level=chosen_level.code,
                 session_count=session_count,
-                capacity=max(2, len(student_ids)),
+                session_duration=session_duration,
+                group_key=group_key,
+                group_size=group_size,
+                is_online=is_online,
+                meeting_link=meeting_links[0] if is_online and len(meeting_links) == 1 else '',
                 notes=f'[sequence-skip-remedial] ایجاد از گزارش رعایت‌نشدن توالی سطوح ترم {current_term.title}.',
-                created_by=request.user,
-            )
-            GroupSessionParticipant.objects.bulk_create(
-                [GroupSessionParticipant(group_session=group_session, student_id=student_id) for student_id in student_ids],
-                ignore_conflicts=True,
-            )
-            ensure_meetings(group_session)
+            ) for student_id in student_ids]
         return Response({
-            'message': f'کلاس جبرانی گروهی سطح {chosen_level.code} برای {len(student_ids)} نفر با {session_count} جلسه ایجاد شد.',
-            'group_session_id': group_session.pk,
-            'student_count': len(student_ids),
+            'message': f'کلاس {type_label} سطح {chosen_level.code} برای {group_size} نفر با {session_count} جلسه در «درخواست کلاس‌ها» ثبت شد.',
+            'class_request_ids': [item.pk for item in created],
+            'student_count': group_size,
             'level': chosen_level.code,
             'session_count': session_count,
         }, status=status.HTTP_201_CREATED)
@@ -4985,6 +5041,12 @@ def _compute_level_suggestion(student):
         level, source, source_date = last_enrollment.class_slot.assigned_level, 'pastEnrollment', last_enrollment.created_at
     elif last_test:
         level, source, source_date = last_test.level, 'levelTest', last_test.updated_at
+
+    # تغییر دستی سطح از هر جای برنامه، اگر تازه‌تر باشد ملاک است
+    from leads.level_history import latest_change
+    change = latest_change(student.pk)
+    if change and (not source_date or change.changed_at > source_date):
+        level, source, source_date = change.level, 'manualChange', change.changed_at
 
     days_since_source = (timezone.now() - source_date).days if source_date else None
     expired = days_since_source is not None and days_since_source > 60
@@ -8992,6 +9054,15 @@ class TermWaitingListView(APIView):
         from leads.models import Debtor as _Debtor
         for _d in _Debtor.objects.filter(term=current_term, not_coming=True).select_related('student'):
             _person_identity_add(not_coming_ids, getattr(_d.student, 'national_code', '') if _d.student_id else '', _d.phone, f'{_d.first_name} {_d.last_name}')
+
+        # مستردشده‌های همین ترم دوباره وارد لیست انتظارِ همین ترم نمی‌شوند
+        from .withdrawals import withdrawn_students
+        for u in withdrawn_students(current_term):
+            u_nc, u_ph, u_nm = _wl_digits(u.national_code), _wl_digits(u.phone)[-10:], _wl_name(f'{u.first_name} {u.last_name}')
+            if u_nc:
+                moved_codes.add(u_nc)
+            if u_ph and u_nm:
+                moved_pn.add((u_ph, u_nm))
 
         def moved_to_followup(prev):
             nc, ph, nm = _wl_digits(prev.get('national_code')), _wl_digits(prev.get('phone'))[-10:], _wl_name(prev.get('student_name'))
